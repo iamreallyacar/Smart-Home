@@ -38,16 +38,16 @@ Give a single user a self-contained smart home web app for one bedroom—pairing
 
 ### Slice 1 — Backend State, SQLite Persistence, Simulation & Live Sync
 
-- [ ] Persist appliance state (`lightOn`, `acOn`, `acTargetTempC`, `blindState`) in SQLite and restore it across backend restarts, initializing sensible defaults on a fresh database.
-- [ ] Expose `GET /api/state` and `PATCH /api/state` with strict request validation (`acTargetTempC` in `16–30`, `blindState` in `'open' | 'closed'`, booleans for `lightOn` and `acOn`), returning `400` on invalid input.
-- [ ] Run a deterministic room-temperature simulation loop (moving toward `acTargetTempC` while AC is On, drifting toward `28°C` ambient while AC is Off) and stream live state updates to connected clients via Server-Sent Events (`GET /api/events`).
-- [ ] Cover state persistence, validation, and temperature simulation/concurrency invariants with automated tests (including a deterministic-seed fuzz/chaos test for timers and concurrent updates).
+- [x] Persist appliance state (`lightOn`, `acOn`, `acTargetTempC`, `blindState`) in SQLite and restore it across backend restarts, initializing sensible defaults on a fresh database.
+- [x] Expose `GET /api/state` and `PATCH /api/state` with strict request validation (`acTargetTempC` in `16–30`, `blindState` in `'open' | 'closed'`, booleans for `lightOn` and `acOn`), returning `400` on invalid input.
+- [x] Run a deterministic room-temperature simulation loop (moving toward `acTargetTempC` while AC is On, drifting toward `28°C` ambient while AC is Off) and stream live state updates to connected clients via Server-Sent Events (`GET /api/events`).
+- [x] Cover state persistence, validation, and temperature simulation/concurrency invariants with automated tests (including a deterministic-seed fuzz/chaos test for timers and concurrent updates).
 
 ### Slice 2 — Control Panel (`/panel`)
 
-- [ ] Boot straight into `/panel` with the Room Light, Air Conditioner, Blind, and Thermostat immediately visible and connected (no login or setup flow).
-- [ ] Provide controls for Light (On/Off), Air Conditioner (On/Off + target temperature `16°C–30°C`), Blind (Open/Closed), and a read-only Thermostat display that updates live as the room temperature changes.
-- [ ] Keep all control panel UI strictly inside `web/src/panel/` (no imports from `web/src/scene/`) and surface clear connection/error feedback if the backend is unavailable.
+- [x] Boot straight into `/panel` with the Room Light, Air Conditioner, Blind, and Thermostat immediately visible and connected (no login or setup flow).
+- [x] Provide controls for Light (On/Off), Air Conditioner (On/Off + target temperature `16°C–30°C`), Blind (Open/Closed), and a read-only Thermostat display that updates live as the room temperature changes.
+- [x] Keep all control panel UI strictly inside `web/src/panel/` (no imports from `web/src/scene/`) and surface clear connection/error feedback if the backend is unavailable.
 
 ### Slice 3 — Live 3D Bedroom Diorama (`/scene`) & Two-Tab Play
 
