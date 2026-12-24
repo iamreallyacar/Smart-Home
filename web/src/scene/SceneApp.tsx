@@ -1,76 +1,160 @@
-import { useEffect, useRef } from 'react';
-import * as THREE from 'three';
+import { useEffect, useRef, useState } from 'react';
+import type { HomeState } from '@smart-home/shared';
+import { fetchHomeState, subscribeHomeState } from '../api/client';
+import { mountBedroomViewport, type BedroomViewport } from './bedroomViewport';
+import './scene.css';
+
+type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
 export function SceneApp() {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<BedroomViewport | null>(null);
+  const stateRef = useRef<HomeState | null>(null);
+  const [state, setState] = useState<HomeState | null>(null);
+  const [connection, setConnection] = useState<ConnectionStatus>('connecting');
+  const [error, setError] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
+
+  stateRef.current = state;
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#18181b');
+    try {
+      const viewport = mountBedroomViewport(container);
+      viewportRef.current = viewport;
+      if (stateRef.current) {
+        viewport.applyState(stateRef.current);
+      }
+      return () => {
+        viewportRef.current = null;
+        viewport.dispose();
+      };
+    } catch (err: unknown) {
+      setRenderError(
+        err instanceof Error ? err.message : 'Unable to initialize WebGL renderer.',
+      );
+      return;
+    }
+  }, []);
 
-    const camera = new THREE.PerspectiveCamera(
-      45,
-      container.clientWidth / container.clientHeight,
-      0.1,
-      100,
-    );
-    camera.position.set(5, 4, 5);
-    camera.lookAt(0, 0, 0);
+  useEffect(() => {
+    if (state) {
+      viewportRef.current?.applyState(state);
+    }
+  }, [state]);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setSize(container.clientWidth, container.clientHeight);
-    container.appendChild(renderer.domElement);
+  useEffect(() => {
+    let active = true;
 
-    const light = new THREE.DirectionalLight(0xffffff, 1.2);
-    light.position.set(4, 6, 4);
-    scene.add(light);
-    scene.add(new THREE.AmbientLight(0xffffff, 0.4));
+    fetchHomeState()
+      .then((initial) => {
+        if (!active) return;
+        setState(initial);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setConnection('disconnected');
+        setError(
+          err instanceof Error
+            ? `Backend unavailable: ${err.message}`
+            : 'Backend unavailable.',
+        );
+      });
 
-    // Placeholder diorama base
-    const floor = new THREE.Mesh(
-      new THREE.BoxGeometry(4, 0.2, 4),
-      new THREE.MeshStandardMaterial({ color: '#a1a1aa' }),
-    );
-    scene.add(floor);
-
-    renderer.render(scene, camera);
-
-    const handleResize = () => {
-      camera.aspect = container.clientWidth / container.clientHeight;
-      camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
-      renderer.render(scene, camera);
-    };
-    window.addEventListener('resize', handleResize);
+    const unsubscribe = subscribeHomeState({
+      onOpen: () => {
+        if (!active) return;
+        setConnection('connected');
+        setError(null);
+      },
+      onState: (nextState) => {
+        if (!active) return;
+        setState(nextState);
+        setConnection('connected');
+      },
+      onError: () => {
+        if (!active) return;
+        setConnection('disconnected');
+        setError('Lost live connection to backend. Retrying automatically...');
+      },
+    });
 
     return () => {
-      window.removeEventListener('resize', handleResize);
-      renderer.dispose();
-      container.removeChild(renderer.domElement);
+      active = false;
+      unsubscribe();
     };
   }, []);
 
+  const statusLabel =
+    connection === 'connected'
+      ? 'Live'
+      : connection === 'connecting'
+        ? 'Connecting...'
+        : 'Disconnected — retrying...';
+
   return (
-    <div style={{ width: '100vw', height: '100vh', position: 'relative' }}>
+    <main className="scene-page">
       <div
-        style={{
-          position: 'absolute',
-          top: 12,
-          left: 12,
-          zIndex: 1,
-          background: 'rgba(0,0,0,0.6)',
-          color: '#fff',
-          padding: '6px 10px',
-          borderRadius: '6px',
-          fontSize: '13px',
-        }}
-      >
-        Smart Home — 3D Diorama (<code>/scene</code>, isolated in <code>web/src/scene/</code>)
-      </div>
-      <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
-    </div>
+        ref={mountRef}
+        className="scene-viewport"
+        role="img"
+        aria-label="Live 3D bedroom diorama with room light, air conditioner, and window blind"
+      />
+      <header className="scene-overlay">
+        <div className="scene-overlay__top">
+          <div>
+            <h1 className="scene-title">Bedroom Diorama</h1>
+            <p className="scene-subtitle">
+              Read-only live view · control devices from <code>/panel</code>
+            </p>
+          </div>
+          <span
+            className={`scene-status scene-status--${connection}`}
+            role="status"
+            aria-live="polite"
+          >
+            <span className="scene-status-dot" />
+            {statusLabel}
+          </span>
+        </div>
+
+        {error && (
+          <div className="scene-error" role="alert">
+            {error}
+          </div>
+        )}
+        {renderError && (
+          <div className="scene-error" role="alert">
+            3D renderer unavailable: {renderError}
+          </div>
+        )}
+
+        {state && (
+          <ul className="scene-chips" aria-label="Live bedroom state">
+            <li className={`scene-chip ${state.lightOn ? 'scene-chip--light-on' : ''}`}>
+              <span className="scene-chip__label">Room Light</span>
+              <strong>{state.lightOn ? 'On' : 'Off'}</strong>
+            </li>
+            <li className={`scene-chip ${state.acOn ? 'scene-chip--ac-on' : ''}`}>
+              <span className="scene-chip__label">Air Conditioner</span>
+              <strong>
+                {state.acOn ? `On · ${state.acTargetTempC.toFixed(1)}°C` : 'Off'}
+              </strong>
+            </li>
+            <li className={`scene-chip ${state.blindState === 'open' ? 'scene-chip--blind-open' : ''}`}>
+              <span className="scene-chip__label">Window Blind</span>
+              <strong>{state.blindState === 'open' ? 'Open' : 'Closed'}</strong>
+            </li>
+            <li className="scene-chip">
+              <span className="scene-chip__label">Room</span>
+              <strong>{state.roomTempC.toFixed(1)}°C</strong>
+            </li>
+          </ul>
+        )}
+      </header>
+    </main>
   );
 }

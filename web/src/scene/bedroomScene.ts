@@ -1,0 +1,543 @@
+import * as THREE from 'three';
+import type { HomeState } from '@smart-home/shared';
+
+export type BedroomSceneState = Pick<HomeState, 'lightOn' | 'acOn' | 'blindState'>;
+
+export interface BedroomVisualReadout {
+  ceilingLightIntensity: number;
+  ambientIntensity: number;
+  bulbEmissiveIntensity: number;
+  acLedEmissiveIntensity: number;
+  acLedColorHex: number;
+  blindCoverageFraction: number;
+}
+
+export interface BedroomDiorama {
+  readonly scene: THREE.Scene;
+  readonly camera: THREE.PerspectiveCamera;
+  applyState(state: BedroomSceneState): void;
+  readVisuals(): BedroomVisualReadout;
+  dispose(): void;
+}
+
+const ROOM_WIDTH = 7;
+const ROOM_DEPTH = 5.5;
+const WALL_HEIGHT = 3.6;
+const WALL_THICKNESS = 0.16;
+
+const WINDOW = {
+  centerX: -1.8,
+  centerY: 2.0,
+  width: 1.9,
+  height: 1.45,
+} as const;
+
+const WINDOW_MIN_X = WINDOW.centerX - WINDOW.width / 2;
+const WINDOW_MAX_X = WINDOW.centerX + WINDOW.width / 2;
+const WINDOW_MIN_Y = WINDOW.centerY - WINDOW.height / 2;
+const WINDOW_MAX_Y = WINDOW.centerY + WINDOW.height / 2;
+
+const BLIND_TOP_Y = WINDOW_MAX_Y + 0.02;
+const BLIND_WIDTH = WINDOW.width + 0.08;
+const BLIND_CLOSED_HEIGHT = WINDOW.height + 0.04;
+const BLIND_OPEN_HEIGHT = 0.13;
+
+const LIGHT_ON_POINT_INTENSITY = 42;
+const LIGHT_ON_AMBIENT_INTENSITY = 0.62;
+const LIGHT_OFF_AMBIENT_INTENSITY = 0.24;
+const BULB_ON_EMISSIVE = 2.8;
+const BULB_OFF_EMISSIVE = 0.04;
+const AC_LED_ON_INTENSITY = 2.6;
+const AC_LED_OFF_INTENSITY = 0.03;
+const AC_LED_GREEN = '#22c55e';
+const AC_LED_OFF_COLOR = '#475569';
+
+const CAMERA_TARGET = new THREE.Vector3(0.05, 1.5, -0.25);
+const CAMERA_BASE_POSITION = new THREE.Vector3(7.4, 5.4, 8.8);
+
+export function frameBedroomCamera(
+  camera: THREE.PerspectiveCamera,
+  width: number,
+  height: number,
+): void {
+  const aspect = Math.max(width, 1) / Math.max(height, 1);
+  const distanceScale = Math.max(1, 1.45 / Math.max(aspect, 0.45));
+  camera.aspect = aspect;
+  camera.position
+    .copy(CAMERA_BASE_POSITION)
+    .sub(CAMERA_TARGET)
+    .multiplyScalar(distanceScale)
+    .add(CAMERA_TARGET);
+  camera.lookAt(CAMERA_TARGET);
+  camera.updateProjectionMatrix();
+}
+
+function addBox(
+  parent: THREE.Object3D,
+  size: [number, number, number],
+  position: [number, number, number],
+  material: THREE.MeshStandardMaterial,
+  options?: { castShadow?: boolean; receiveShadow?: boolean; name?: string },
+): THREE.Mesh {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), material);
+  mesh.position.set(...position);
+  mesh.castShadow = options?.castShadow ?? true;
+  mesh.receiveShadow = options?.receiveShadow ?? true;
+  if (options?.name) mesh.name = options.name;
+  parent.add(mesh);
+  return mesh;
+}
+
+function computeBlindCoverage(scene: THREE.Scene, blindPanel: THREE.Mesh): number {
+  scene.updateMatrixWorld(true);
+  const bounds = new THREE.Box3().setFromObject(blindPanel);
+  if (bounds.isEmpty()) return 0;
+
+  const overlapX = Math.max(
+    0,
+    Math.min(bounds.max.x, WINDOW_MAX_X) - Math.max(bounds.min.x, WINDOW_MIN_X),
+  );
+  const overlapY = Math.max(
+    0,
+    Math.min(bounds.max.y, WINDOW_MAX_Y) - Math.max(bounds.min.y, WINDOW_MIN_Y),
+  );
+  const coverage = (overlapX * overlapY) / (WINDOW.width * WINDOW.height);
+  return Math.min(1, Math.max(0, coverage));
+}
+
+export function buildBedroomDiorama(): BedroomDiorama {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#0b1220');
+
+  const camera = new THREE.PerspectiveCamera(36, 16 / 9, 0.1, 100);
+  frameBedroomCamera(camera, 1600, 900);
+
+  // --- Shared materials ---
+  const wallMaterial = new THREE.MeshStandardMaterial({
+    color: '#d8d2c6',
+    roughness: 0.92,
+    metalness: 0,
+  });
+  const floorMaterial = new THREE.MeshStandardMaterial({
+    color: '#9a6a41',
+    roughness: 0.78,
+    metalness: 0,
+  });
+  const trimMaterial = new THREE.MeshStandardMaterial({
+    color: '#f4f1ea',
+    roughness: 0.8,
+    metalness: 0,
+  });
+  const darkWoodMaterial = new THREE.MeshStandardMaterial({
+    color: '#4a3729',
+    roughness: 0.82,
+    metalness: 0,
+  });
+  const woodMaterial = new THREE.MeshStandardMaterial({
+    color: '#6b4e38',
+    roughness: 0.8,
+    metalness: 0,
+  });
+  const linenMaterial = new THREE.MeshStandardMaterial({
+    color: '#e7dcc8',
+    roughness: 0.95,
+    metalness: 0,
+  });
+  const mattressMaterial = new THREE.MeshStandardMaterial({
+    color: '#f4efe4',
+    roughness: 0.95,
+    metalness: 0,
+  });
+  const blanketMaterial = new THREE.MeshStandardMaterial({
+    color: '#3f6b8c',
+    roughness: 0.95,
+    metalness: 0,
+  });
+  const pillowMaterial = new THREE.MeshStandardMaterial({
+    color: '#fffaf0',
+    roughness: 0.95,
+    metalness: 0,
+  });
+  const metalMaterial = new THREE.MeshStandardMaterial({
+    color: '#334155',
+    roughness: 0.45,
+    metalness: 0.4,
+  });
+
+  // --- Diorama base and room shell ---
+  const base = addBox(
+    scene,
+    [ROOM_WIDTH + 0.5, 0.28, ROOM_DEPTH + 0.4],
+    [0, -0.22, 0],
+    new THREE.MeshStandardMaterial({ color: '#111827', roughness: 0.85 }),
+    { castShadow: false, receiveShadow: true, name: 'diorama-base' },
+  );
+  base.receiveShadow = true;
+
+  addBox(
+    scene,
+    [ROOM_WIDTH, 0.16, ROOM_DEPTH],
+    [0, -0.08, 0],
+    floorMaterial,
+    { castShadow: false, receiveShadow: true, name: 'floor' },
+  );
+
+  // Thin floorboards for a bit of visual texture
+  const floorboardMaterial = new THREE.MeshStandardMaterial({
+    color: '#84572f',
+    roughness: 0.85,
+    metalness: 0,
+  });
+  for (let i = -2; i <= 2; i++) {
+    addBox(
+      scene,
+      [ROOM_WIDTH, 0.006, 0.025],
+      [0, 0.004, i * 1.05],
+      floorboardMaterial,
+      { castShadow: false, receiveShadow: true },
+    );
+  }
+
+  addBox(
+    scene,
+    [ROOM_WIDTH + WALL_THICKNESS, WALL_HEIGHT, WALL_THICKNESS],
+    [0, WALL_HEIGHT / 2, -ROOM_DEPTH / 2 - WALL_THICKNESS / 2],
+    wallMaterial,
+    { castShadow: false, receiveShadow: true, name: 'back-wall' },
+  );
+  addBox(
+    scene,
+    [WALL_THICKNESS, WALL_HEIGHT, ROOM_DEPTH],
+    [-ROOM_WIDTH / 2 - WALL_THICKNESS / 2, WALL_HEIGHT / 2, 0],
+    wallMaterial,
+    { castShadow: false, receiveShadow: true, name: 'left-wall' },
+  );
+
+  // Baseboards
+  addBox(scene, [ROOM_WIDTH, 0.2, 0.05], [0, 0.1, -ROOM_DEPTH / 2 + 0.025], trimMaterial, {
+    castShadow: false,
+  });
+  addBox(
+    scene,
+    [0.05, 0.2, ROOM_DEPTH],
+    [-ROOM_WIDTH / 2 + 0.025, 0.1, 0],
+    trimMaterial,
+    { castShadow: false },
+  );
+
+  // Rug
+  addBox(
+    scene,
+    [3.0, 0.026, 1.9],
+    [0.8, 0.015, 1.15],
+    new THREE.MeshStandardMaterial({ color: '#d8c9b2', roughness: 0.98 }),
+    { castShadow: false, receiveShadow: true },
+  );
+  addBox(
+    scene,
+    [2.72, 0.032, 1.64],
+    [0.8, 0.02, 1.15],
+    new THREE.MeshStandardMaterial({ color: '#365d68', roughness: 0.98 }),
+    { castShadow: false, receiveShadow: true },
+  );
+
+  // --- Window with blind ---
+  const windowGroup = new THREE.Group();
+  windowGroup.name = 'window';
+  scene.add(windowGroup);
+
+  const skyMaterial = new THREE.MeshStandardMaterial({
+    color: '#9bd7ef',
+    emissive: '#60a5fa',
+    emissiveIntensity: 0.45,
+    roughness: 0.4,
+    metalness: 0,
+  });
+  addBox(
+    windowGroup,
+    [WINDOW.width, WINDOW.height, 0.02],
+    [WINDOW.centerX, WINDOW.centerY, -ROOM_DEPTH / 2 + 0.012],
+    skyMaterial,
+    { castShadow: false, receiveShadow: false, name: 'window-sky' },
+  );
+
+  // Window frame
+  const frameZ = -ROOM_DEPTH / 2 + 0.06;
+  const frameBar = 0.11;
+  addBox(windowGroup, [WINDOW.width + frameBar * 2, frameBar, 0.13], [WINDOW.centerX, WINDOW_MAX_Y + frameBar / 2, frameZ], trimMaterial, { castShadow: false });
+  addBox(windowGroup, [WINDOW.width + frameBar * 2, frameBar, 0.13], [WINDOW.centerX, WINDOW_MIN_Y - frameBar / 2, frameZ], trimMaterial, { castShadow: false });
+  addBox(windowGroup, [frameBar, WINDOW.height, 0.13], [WINDOW_MIN_X - frameBar / 2, WINDOW.centerY, frameZ], trimMaterial, { castShadow: false });
+  addBox(windowGroup, [frameBar, WINDOW.height, 0.13], [WINDOW_MAX_X + frameBar / 2, WINDOW.centerY, frameZ], trimMaterial, { castShadow: false });
+  // Mullions
+  addBox(windowGroup, [0.055, WINDOW.height, 0.07], [WINDOW.centerX, WINDOW.centerY, frameZ + 0.01], trimMaterial, { castShadow: false });
+  addBox(windowGroup, [WINDOW.width, 0.055, 0.07], [WINDOW.centerX, WINDOW.centerY, frameZ + 0.01], trimMaterial, { castShadow: false });
+  // Sill
+  addBox(windowGroup, [WINDOW.width + 0.3, 0.09, 0.24], [WINDOW.centerX, WINDOW_MIN_Y - frameBar - 0.04, -ROOM_DEPTH / 2 + 0.13], trimMaterial, { castShadow: false });
+
+  const blindZ = -ROOM_DEPTH / 2 + 0.15;
+  const blindPanel = new THREE.Mesh(
+    new THREE.BoxGeometry(BLIND_WIDTH, 1, 0.045),
+    linenMaterial,
+  );
+  blindPanel.name = 'blind-panel';
+  blindPanel.position.set(WINDOW.centerX, BLIND_TOP_Y - BLIND_CLOSED_HEIGHT / 2, blindZ);
+  blindPanel.scale.y = BLIND_CLOSED_HEIGHT;
+  blindPanel.castShadow = true;
+  blindPanel.receiveShadow = true;
+  windowGroup.add(blindPanel);
+
+  const blindRail = addBox(
+    windowGroup,
+    [BLIND_WIDTH + 0.02, 0.055, 0.07],
+    [WINDOW.centerX, 0, blindZ + 0.025],
+    woodMaterial,
+    { castShadow: false },
+  );
+  blindRail.name = 'blind-rail';
+
+  // Valance above the window opening
+  addBox(
+    windowGroup,
+    [BLIND_WIDTH + 0.08, 0.14, 0.11],
+    [WINDOW.centerX, WINDOW_MAX_Y + 0.13, blindZ + 0.04],
+    linenMaterial,
+    { castShadow: false },
+  );
+
+  // --- Bed ---
+  const bedGroup = new THREE.Group();
+  bedGroup.name = 'bed';
+  scene.add(bedGroup);
+
+  addBox(bedGroup, [2.1, 0.36, 2.3], [0.85, 0.28, -1.18], darkWoodMaterial);
+  // Legs
+  for (const x of [0.0, 1.7]) {
+    for (const z of [-2.2, -0.2]) {
+      addBox(bedGroup, [0.14, 0.12, 0.14], [x, 0.06, z], darkWoodMaterial);
+    }
+  }
+  // Headboard
+  addBox(bedGroup, [2.16, 1.08, 0.14], [0.85, 0.82, -2.34], darkWoodMaterial);
+  addBox(bedGroup, [1.78, 0.66, 0.09], [0.85, 0.86, -2.255], woodMaterial, {
+    castShadow: false,
+  });
+  // Mattress, blanket, pillows
+  addBox(bedGroup, [1.94, 0.27, 2.1], [0.85, 0.59, -1.18], mattressMaterial);
+  addBox(bedGroup, [1.99, 0.11, 1.32], [0.85, 0.755, -0.73], blanketMaterial);
+  addBox(bedGroup, [2.0, 0.12, 0.2], [0.85, 0.76, -1.33], blanketMaterial, {
+    castShadow: false,
+  });
+  const leftPillow = addBox(bedGroup, [0.74, 0.17, 0.43], [0.4, 0.81, -1.92], pillowMaterial);
+  leftPillow.rotation.y = 0.06;
+  const rightPillow = addBox(bedGroup, [0.74, 0.17, 0.43], [1.3, 0.81, -1.92], pillowMaterial);
+  rightPillow.rotation.y = -0.05;
+
+  // --- Nightstand, books, plant ---
+  const nightstandX = -1.82;
+  addBox(scene, [0.86, 0.62, 0.54], [nightstandX, 0.31, -2.34], woodMaterial);
+  addBox(scene, [0.94, 0.07, 0.62], [nightstandX, 0.655, -2.34], darkWoodMaterial);
+  addBox(scene, [0.66, 0.2, 0.03], [nightstandX, 0.44, -2.06], darkWoodMaterial, {
+    castShadow: false,
+  });
+  const knob = new THREE.Mesh(
+    new THREE.SphereGeometry(0.035, 12, 10),
+    new THREE.MeshStandardMaterial({ color: '#d6b98c', roughness: 0.35, metalness: 0.6 }),
+  );
+  knob.position.set(nightstandX, 0.44, -2.04);
+  scene.add(knob);
+
+  // Books
+  addBox(scene, [0.36, 0.055, 0.26], [-2.02, 0.718, -2.35], new THREE.MeshStandardMaterial({ color: '#8b3a3a', roughness: 0.85 }), { castShadow: false });
+  addBox(scene, [0.32, 0.05, 0.24], [-2.0, 0.77, -2.35], new THREE.MeshStandardMaterial({ color: '#2f5d50', roughness: 0.85 }), { castShadow: false });
+  // Plant
+  const pot = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.12, 0.09, 0.2, 16),
+    new THREE.MeshStandardMaterial({ color: '#bf7649', roughness: 0.85 }),
+  );
+  pot.position.set(-1.47, 0.79, -2.34);
+  pot.castShadow = true;
+  scene.add(pot);
+  const leafMaterial = new THREE.MeshStandardMaterial({ color: '#3f7a4c', roughness: 0.8 });
+  for (const [dx, dy, dz, scale] of [
+    [0, 0.19, 0, 1],
+    [0.09, 0.15, 0.04, 0.75],
+    [-0.08, 0.16, -0.03, 0.7],
+    [0.02, 0.14, -0.09, 0.65],
+  ] as const) {
+    const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.11 * scale, 12, 10), leafMaterial);
+    leaf.position.set(-1.47 + dx, 0.81 + dy, -2.34 + dz);
+    leaf.scale.set(0.75, 1.35, 0.75);
+    leaf.castShadow = true;
+    scene.add(leaf);
+  }
+
+  // --- Air conditioner unit + status LED ---
+  const acGroup = new THREE.Group();
+  acGroup.name = 'air-conditioner';
+  scene.add(acGroup);
+  const acBodyMaterial = new THREE.MeshStandardMaterial({
+    color: '#f8fafc',
+    roughness: 0.45,
+    metalness: 0.05,
+  });
+  addBox(acGroup, [1.65, 0.46, 0.26], [1.0, 2.98, -2.62], acBodyMaterial);
+  addBox(
+    acGroup,
+    [1.42, 0.075, 0.03],
+    [1.0, 2.82, -2.48],
+    new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.6 }),
+    { castShadow: false },
+  );
+  for (let i = -2; i <= 2; i++) {
+    addBox(
+      acGroup,
+      [0.24, 0.022, 0.012],
+      [0.76 + i * 0.29, 2.82, -2.46],
+      trimMaterial,
+      { castShadow: false, receiveShadow: false },
+    );
+  }
+  const acLedMaterial = new THREE.MeshStandardMaterial({
+    color: AC_LED_OFF_COLOR,
+    emissive: AC_LED_OFF_COLOR,
+    emissiveIntensity: AC_LED_OFF_INTENSITY,
+    roughness: 0.3,
+    metalness: 0,
+  });
+  const acLed = new THREE.Mesh(new THREE.SphereGeometry(0.052, 16, 12), acLedMaterial);
+  acLed.name = 'ac-status-led';
+  acLed.position.set(1.69, 3.03, -2.475);
+  acGroup.add(acLed);
+
+  // --- Lighting ---
+  const ambientLight = new THREE.AmbientLight('#9db3d1', LIGHT_OFF_AMBIENT_INTENSITY);
+  ambientLight.name = 'ambient-light';
+  scene.add(ambientLight);
+
+  const fillLight = new THREE.DirectionalLight('#cfe2ff', 0.5);
+  fillLight.name = 'fill-light';
+  fillLight.position.set(6, 8, 7);
+  scene.add(fillLight);
+
+  const windowLight = new THREE.DirectionalLight('#93c5fd', 0.32);
+  windowLight.name = 'window-light';
+  windowLight.position.set(-2.2, 3.0, -5.5);
+  scene.add(windowLight);
+
+  const ceilingLight = new THREE.PointLight(
+    '#ffd9a0',
+    0,
+    16,
+    2,
+  );
+  ceilingLight.name = 'ceiling-light';
+  ceilingLight.position.set(0.8, 2.95, 0.55);
+  ceilingLight.castShadow = true;
+  ceilingLight.shadow.mapSize.set(1024, 1024);
+  ceilingLight.shadow.bias = -0.002;
+  ceilingLight.shadow.radius = 4;
+  scene.add(ceilingLight);
+
+  // Pendant fixture
+  const fixtureRod = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.028, 0.028, 0.86, 12),
+    metalMaterial,
+  );
+  fixtureRod.position.set(0.8, 3.58, 0.55);
+  fixtureRod.castShadow = true;
+  scene.add(fixtureRod);
+
+  const shadeMaterial = new THREE.MeshStandardMaterial({
+    color: '#efe4cf',
+    roughness: 0.82,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const shade = new THREE.Mesh(
+    new THREE.ConeGeometry(0.46, 0.34, 32, 1, true),
+    shadeMaterial,
+  );
+  shade.name = 'light-shade';
+  shade.position.set(0.8, 3.25, 0.55);
+  shade.castShadow = true;
+  scene.add(shade);
+
+  const bulbMaterial = new THREE.MeshStandardMaterial({
+    color: '#fff4d6',
+    emissive: '#ffb347',
+    emissiveIntensity: BULB_OFF_EMISSIVE,
+    roughness: 0.35,
+    metalness: 0,
+  });
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.13, 20, 16), bulbMaterial);
+  bulb.name = 'light-bulb';
+  bulb.position.set(0.8, 3.06, 0.55);
+  scene.add(bulb);
+
+  const labelMaterial = new THREE.MeshStandardMaterial({
+    color: '#e2e8f0',
+    roughness: 0.5,
+  });
+  // Small wall frame decor on back wall, right of AC
+  addBox(scene, [0.62, 0.82, 0.04], [2.72, 2.25, -ROOM_DEPTH / 2 + 0.02], darkWoodMaterial, {
+    castShadow: false,
+  });
+  addBox(scene, [0.5, 0.7, 0.03], [2.72, 2.25, -ROOM_DEPTH / 2 + 0.045], labelMaterial, {
+    castShadow: false,
+  });
+
+  const applyState = (state: BedroomSceneState): void => {
+    ceilingLight.intensity = state.lightOn ? LIGHT_ON_POINT_INTENSITY : 0;
+    ambientLight.intensity = state.lightOn
+      ? LIGHT_ON_AMBIENT_INTENSITY
+      : LIGHT_OFF_AMBIENT_INTENSITY;
+    ambientLight.color.set(state.lightOn ? '#ffe8c7' : '#9db3d1');
+    bulbMaterial.emissiveIntensity = state.lightOn
+      ? BULB_ON_EMISSIVE
+      : BULB_OFF_EMISSIVE;
+    bulbMaterial.color.set(state.lightOn ? '#fff7e6' : '#cbd5e1');
+
+    acLedMaterial.color.set(state.acOn ? AC_LED_GREEN : AC_LED_OFF_COLOR);
+    acLedMaterial.emissive.set(state.acOn ? AC_LED_GREEN : AC_LED_OFF_COLOR);
+    acLedMaterial.emissiveIntensity = state.acOn
+      ? AC_LED_ON_INTENSITY
+      : AC_LED_OFF_INTENSITY;
+
+    const blindHeight =
+      state.blindState === 'open' ? BLIND_OPEN_HEIGHT : BLIND_CLOSED_HEIGHT;
+    blindPanel.scale.y = blindHeight;
+    blindPanel.position.y = BLIND_TOP_Y - blindHeight / 2;
+    blindRail.position.y = BLIND_TOP_Y - blindHeight - 0.02;
+  };
+
+  const readVisuals = (): BedroomVisualReadout => ({
+    ceilingLightIntensity: ceilingLight.intensity,
+    ambientIntensity: ambientLight.intensity,
+    bulbEmissiveIntensity: bulbMaterial.emissiveIntensity,
+    acLedEmissiveIntensity: acLedMaterial.emissiveIntensity,
+    acLedColorHex: acLedMaterial.emissive.getHex(),
+    blindCoverageFraction: computeBlindCoverage(scene, blindPanel),
+  });
+
+  const dispose = (): void => {
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    scene.traverse((object) => {
+      if (object instanceof THREE.Mesh) {
+        geometries.add(object.geometry);
+        const material = object.material;
+        if (Array.isArray(material)) {
+          material.forEach((item) => materials.add(item));
+        } else {
+          materials.add(material);
+        }
+      }
+    });
+    geometries.forEach((geometry) => geometry.dispose());
+    materials.forEach((material) => material.dispose());
+  };
+
+  applyState({ lightOn: false, acOn: false, blindState: 'closed' });
+
+  return { scene, camera, applyState, readVisuals, dispose };
+}

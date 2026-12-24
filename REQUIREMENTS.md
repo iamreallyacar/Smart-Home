@@ -51,6 +51,6 @@ Give a single user a self-contained smart home web app for one bedroom—pairing
 
 ### Slice 3 — Live 3D Bedroom Diorama (`/scene`) & Two-Tab Play
 
-- [ ] Render a read-only Three.js bedroom diorama in `web/src/scene/` subscribed to live backend state via SSE so control panel changes reflect immediately without refreshing.
-- [ ] Reflect all three appliances visually in 3D: Room Light illuminates/dims the bedroom, Air Conditioner shows an On/Off status LED, and Blind opens/closes over the window.
-- [ ] Confirm `./play` starts backend + frontend and opens both `/panel` and `/scene` tabs, and `./verify` passes with zero errors.
+- [x] Render a read-only Three.js bedroom diorama in `web/src/scene/` subscribed to live backend state via SSE so control panel changes reflect immediately without refreshing.
+- [x] Reflect all three appliances visually in 3D: Room Light illuminates/dims the bedroom, Air Conditioner shows an On/Off status LED, and Blind opens/closes over the window.
+- [x] Confirm `./play` starts backend + frontend and opens both `/panel` and `/scene` tabs, and `./verify` passes with zero errors.

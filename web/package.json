@@ -7,7 +7,7 @@
     "dev": "vite --port 5173",
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test"
+    "test": "node --test --import tsx src/**/*.test.ts"
   },
   "dependencies": {
     "@smart-home/shared": "*",
@@ -20,6 +20,7 @@
     "@types/react-dom": "^19.1.0",
     "@types/three": "^0.175.0",
     "@vitejs/plugin-react": "^4.4.1",
+    "tsx": "^4.23.16",
     "vite": "^6.3.2"
   }
 }
