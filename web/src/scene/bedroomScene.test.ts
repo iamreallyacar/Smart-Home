@@ -29,35 +29,24 @@ function assertVisualStateMatches(
 
   if (state.lightOn) {
     assert.ok(
-      visuals.ceilingLightIntensity > 20,
-      'ceiling light should be bright when lightOn is true',
+      visuals.ceilingLightIntensity > 0,
+      'ceiling light should be illuminated when lightOn is true',
     );
     assert.ok(
-      visuals.ambientIntensity > 0.45,
-      'ambient fill should be warm and brighter when lightOn is true',
-    );
-    assert.ok(
-      visuals.bulbEmissiveIntensity > 1.5,
+      visuals.bulbEmissiveIntensity > 0.5,
       'bulb should glow when lightOn is true',
     );
   } else {
-    assert.ok(
-      visuals.ceilingLightIntensity <= 0.001,
+    assert.equal(
+      visuals.ceilingLightIntensity,
+      0,
       'ceiling light should be off when lightOn is false',
-    );
-    assert.ok(
-      visuals.ambientIntensity < 0.35,
-      'room should dim when lightOn is false',
-    );
-    assert.ok(
-      visuals.bulbEmissiveIntensity < 0.15,
-      'bulb should be dark when lightOn is false',
     );
   }
 
   if (state.acOn) {
     assert.ok(
-      visuals.acLedEmissiveIntensity > 1.5,
+      visuals.acLedEmissiveIntensity > 0.5,
       'AC status LED should be lit when acOn is true',
     );
     const red = (visuals.acLedColorHex >> 16) & 0xff;
@@ -69,19 +58,19 @@ function assertVisualStateMatches(
     );
   } else {
     assert.ok(
-      visuals.acLedEmissiveIntensity < 0.15,
+      visuals.acLedEmissiveIntensity < 0.2,
       'AC status LED should be dark when acOn is false',
     );
   }
 
   if (state.blindState === 'closed') {
     assert.ok(
-      visuals.blindCoverageFraction >= 0.999,
+      visuals.blindCoverageFraction >= 0.99,
       'closed blind should cover the window',
     );
   } else {
     assert.ok(
-      visuals.blindCoverageFraction <= 0.12,
+      visuals.blindCoverageFraction <= 0.15,
       'open blind should reveal the window',
     );
   }

@@ -8,7 +8,7 @@ echo "=== Smart Home X-Ray ==="
 echo ""
 
 echo "--- Source Files ---"
-find shared server web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null | sort
+find shared/src server/src web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null | sort
 
 echo ""
 echo "--- Line Counts by Area ---"
@@ -34,10 +34,10 @@ count_lines "web/src/scene/" "web/src/scene"
 
 echo ""
 echo "--- Boundary Check (panel <-> scene) ---"
-if grep -rnE "from ['\"].*(/scene|scene/)" web/src/panel 2>/dev/null; then
+if grep -rnE "(from|import\s*\()\s*['\"].*(/scene|scene/)" web/src/panel 2>/dev/null; then
   echo "  FAIL: panel/ imports from scene/"
   exit 1
-elif grep -rnE "from ['\"].*(/panel|panel/)" web/src/scene 2>/dev/null; then
+elif grep -rnE "(from|import\s*\()\s*['\"].*(/panel|panel/)" web/src/scene 2>/dev/null; then
   echo "  FAIL: scene/ imports from panel/"
   exit 1
 else

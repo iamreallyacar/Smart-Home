@@ -10,6 +10,7 @@ export interface HomeState {
   acTargetTempC: number;
   blindState: BlindState;
   roomTempC: number;
+  revision: number;
   updatedAt: string;
 }
 

@@ -10,6 +10,9 @@ npm run typecheck
 echo "==> Lint (includes panel/scene isolation check)"
 npm run lint
 
+echo "==> X-Ray (boundary & source check)"
+./xray
+
 echo "==> Build"
 npm run build
 

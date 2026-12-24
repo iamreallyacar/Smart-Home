@@ -1,6 +1,5 @@
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import cors from 'cors';
 import type { HomeState } from '@smart-home/shared';
 import {
   DEFAULT_TEMP_STEP_C,
@@ -11,6 +10,7 @@ import {
 export interface CreateAppOptions {
   dbPath?: string;
   tickIntervalMs?: number;
+  keepAliveIntervalMs?: number;
   tempStepC?: number;
   startSimulation?: boolean;
 }
@@ -32,16 +32,29 @@ export const DEFAULT_DB_PATH = path.resolve(
 export function createApp(options: CreateAppOptions = {}): ServerInstance {
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? DEFAULT_DB_PATH;
   const tickIntervalMs = options.tickIntervalMs ?? 2000;
+  const keepAliveIntervalMs = options.keepAliveIntervalMs ?? 25000;
   const tempStepC = options.tempStepC ?? DEFAULT_TEMP_STEP_C;
   const startSimulation = options.startSimulation ?? true;
 
   const store = new HomeStateStore(dbPath, { tempStepC });
   const sseClients = new Set<Response>();
 
+  const writeSse = (client: Response, payload: string) => {
+    if (client.writableEnded || client.destroyed) {
+      sseClients.delete(client);
+      return;
+    }
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  };
+
   const broadcast = (state: HomeState) => {
     const payload = `data: ${JSON.stringify(state)}\n\n`;
     for (const client of sseClients) {
-      client.write(payload);
+      writeSse(client, payload);
     }
   };
 
@@ -54,8 +67,21 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   };
 
   const app = express();
-  app.use(cors());
   app.use(express.json());
+
+  // Reject cross-origin state-changing requests (same-origin Vite proxy or localhost only)
+  const isAllowedOrigin = (origin: string): boolean => {
+    try {
+      const parsed = new URL(origin);
+      return (
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '[::1]'
+      );
+    } catch {
+      return false;
+    }
+  };
 
   // Handle malformed JSON payloads with 400 Bad Request
   app.use(
@@ -86,6 +112,12 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   });
 
   app.patch('/api/state', (req, res) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && !isAllowedOrigin(origin)) {
+      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+      return;
+    }
+
     const validation = validatePatchRequest(req.body);
     if (!validation.ok) {
       res.status(400).json({ error: validation.error });
@@ -105,11 +137,13 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     res.flushHeaders();
 
     sseClients.add(res);
-    res.write(`data: ${JSON.stringify(store.getState())}\n\n`);
+    writeSse(res, `data: ${JSON.stringify(store.getState())}\n\n`);
 
-    req.on('close', () => {
+    const removeClient = () => {
       sseClients.delete(res);
-    });
+    };
+    req.on('close', removeClient);
+    res.on('error', removeClient);
   });
 
   let simTimer: NodeJS.Timeout | undefined;
@@ -119,9 +153,9 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     simTimer = setInterval(tick, tickIntervalMs);
     keepAliveTimer = setInterval(() => {
       for (const client of sseClients) {
-        client.write(': keep-alive\n\n');
+        writeSse(client, ': keep-alive\n\n');
       }
-    }, 25000);
+    }, keepAliveIntervalMs);
   }
 
   const close = () => {

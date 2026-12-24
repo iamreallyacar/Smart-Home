@@ -39,7 +39,8 @@ async function openSseReader(baseUrl: string): Promise<SseReader> {
   const decoder = new TextDecoder();
   let buffer = '';
 
-  const next = async (): Promise<HomeState> => {
+  const next = async (timeoutMs = 3000): Promise<HomeState> => {
+    const deadline = Date.now() + timeoutMs;
     while (true) {
       const separator = buffer.indexOf('\n\n');
       if (separator !== -1) {
@@ -51,7 +52,19 @@ async function openSseReader(baseUrl: string): Promise<SseReader> {
         if (!dataLine) continue;
         return JSON.parse(dataLine.slice(6)) as HomeState;
       }
-      const { value, done } = await reader.read();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`);
+      }
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`)),
+            remaining,
+          ),
+        ),
+      ]);
       if (done) throw new Error('SSE stream closed unexpectedly');
       buffer += decoder.decode(value, { stream: true });
     }

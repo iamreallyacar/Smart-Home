@@ -29,6 +29,13 @@ export default tseslint.config(
           ],
         },
       ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'ImportExpression[source.value=/(^|\\/)scene(\\/|$)/]',
+          message: 'panel/ must stay isolated from scene/ (including dynamic import()).',
+        },
+      ],
     },
   },
   {
@@ -44,6 +51,13 @@ export default tseslint.config(
               message: 'scene/ must stay isolated from panel/. Share types via @smart-home/shared or API helpers via web/src/api/.',
             },
           ],
+        },
+      ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'ImportExpression[source.value=/(^|\\/)panel(\\/|$)/]',
+          message: 'scene/ must stay isolated from panel/ (including dynamic import()).',
         },
       ],
     },

@@ -7,7 +7,11 @@ cd "$ROOT_DIR"
 cleanup() {
   echo ""
   echo "[play] Shutting down..."
-  kill "${SERVER_PID:-}" "${WEB_PID:-}" 2>/dev/null || true
+  for pid in "${SERVER_PID:-}" "${WEB_PID:-}"; do
+    if [ -n "$pid" ]; then
+      kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    fi
+  done
   wait "${SERVER_PID:-}" "${WEB_PID:-}" 2>/dev/null || true
 }
 trap cleanup INT TERM EXIT
@@ -15,19 +19,27 @@ trap cleanup INT TERM EXIT
 echo "[play] Building shared package..."
 npm --workspace=shared run build
 
-echo "[play] Starting backend (http://localhost:3001)..."
-npm run dev:server &
+echo "[play] Starting backend (http://127.0.0.1:3001)..."
+setsid npm run dev:server &
 SERVER_PID=$!
 
 echo "[play] Starting frontend (http://localhost:5173)..."
-npm run dev:web &
+setsid npm run dev:web &
 WEB_PID=$!
 
-# Wait until both backend and Vite are listening, then open both tabs
+# Wait until both backend and Vite are listening, failing fast if either exits
 READY=0
 for _ in $(seq 1 80); do
-  if curl -sSf http://localhost:3001/api/health >/dev/null 2>&1 \
-    && curl -sSf http://localhost:5173 >/dev/null 2>&1; then
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[play] ERROR: backend exited unexpectedly." >&2
+    exit 1
+  fi
+  if ! kill -0 "$WEB_PID" 2>/dev/null; then
+    echo "[play] ERROR: frontend exited unexpectedly." >&2
+    exit 1
+  fi
+  if curl -sSf --connect-timeout 1 --max-time 1 http://127.0.0.1:3001/api/health >/dev/null 2>&1 \
+    && curl -sSf --connect-timeout 1 --max-time 1 http://localhost:5173 >/dev/null 2>&1; then
     READY=1
     break
   fi

@@ -8,6 +8,7 @@ import {
 } from '@smart-home/shared';
 import {
   fetchHomeState,
+  mergeHomeState,
   patchHomeState,
   subscribeHomeState,
 } from '../api/client';
@@ -39,15 +40,16 @@ export function PanelApp() {
 
   useEffect(() => {
     let active = true;
+    let sseConnected = false;
 
     fetchHomeState()
       .then((initial) => {
         if (!active) return;
-        setState(initial);
+        setState((prev) => mergeHomeState(prev, initial));
         setError(null);
       })
       .catch((err: unknown) => {
-        if (!active) return;
+        if (!active || sseConnected) return;
         setConnection('disconnected');
         setError(
           err instanceof Error
@@ -59,16 +61,19 @@ export function PanelApp() {
     const unsubscribe = subscribeHomeState({
       onOpen: () => {
         if (!active) return;
+        sseConnected = true;
         setConnection('connected');
         setError(null);
       },
       onState: (nextState) => {
         if (!active) return;
-        setState(nextState);
+        sseConnected = true;
+        setState((prev) => mergeHomeState(prev, nextState));
         setConnection('connected');
       },
       onError: () => {
         if (!active) return;
+        sseConnected = false;
         setConnection('disconnected');
         setError('Lost live connection to backend. Retrying automatically...');
       },
@@ -85,7 +90,7 @@ export function PanelApp() {
     setError(null);
     try {
       const updated = await patchHomeState(patch);
-      setState(updated);
+      setState((prev) => mergeHomeState(prev, updated));
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to update device.');
     } finally {
@@ -236,7 +241,6 @@ export function PanelApp() {
                 max={AC_MAX_TEMP_C}
                 step={0.5}
                 value={state.acTargetTempC}
-                disabled={pending}
                 onChange={(e) =>
                   void updateState({ acTargetTempC: Number(e.target.value) })
                 }

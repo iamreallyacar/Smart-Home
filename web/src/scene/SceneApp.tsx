@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { HomeState } from '@smart-home/shared';
-import { fetchHomeState, subscribeHomeState } from '../api/client';
+import {
+  fetchHomeState,
+  mergeHomeState,
+  subscribeHomeState,
+} from '../api/client';
 import { mountBedroomViewport, type BedroomViewport } from './bedroomViewport';
 import './scene.css';
 
@@ -47,15 +51,16 @@ export function SceneApp() {
 
   useEffect(() => {
     let active = true;
+    let sseConnected = false;
 
     fetchHomeState()
       .then((initial) => {
         if (!active) return;
-        setState(initial);
+        setState((prev) => mergeHomeState(prev, initial));
         setError(null);
       })
       .catch((err: unknown) => {
-        if (!active) return;
+        if (!active || sseConnected) return;
         setConnection('disconnected');
         setError(
           err instanceof Error
@@ -67,16 +72,19 @@ export function SceneApp() {
     const unsubscribe = subscribeHomeState({
       onOpen: () => {
         if (!active) return;
+        sseConnected = true;
         setConnection('connected');
         setError(null);
       },
       onState: (nextState) => {
         if (!active) return;
-        setState(nextState);
+        sseConnected = true;
+        setState((prev) => mergeHomeState(prev, nextState));
         setConnection('connected');
       },
       onError: () => {
         if (!active) return;
+        sseConnected = false;
         setConnection('disconnected');
         setError('Lost live connection to backend. Retrying automatically...');
       },

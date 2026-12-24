@@ -1,5 +1,15 @@
 import type { HomeState, PatchHomeStateRequest } from '@smart-home/shared';
 
+export function mergeHomeState(
+  current: HomeState | null,
+  incoming: HomeState,
+): HomeState {
+  if (current && incoming.revision < current.revision) {
+    return current;
+  }
+  return incoming;
+}
+
 export async function fetchHomeState(): Promise<HomeState> {
   const res = await fetch('/api/state');
   if (!res.ok) {

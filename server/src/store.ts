@@ -166,6 +166,7 @@ export class HomeStateStore {
         acTargetTempC: row.ac_target_temp_c,
         blindState: row.blind_state,
         roomTempC: this.ambientTempC,
+        revision: 0,
         updatedAt: new Date().toISOString(),
       };
     } else {
@@ -184,6 +185,7 @@ export class HomeStateStore {
       this.state = {
         ...DEFAULT_APPLIANCE_STATE,
         roomTempC: this.ambientTempC,
+        revision: 0,
         updatedAt: new Date().toISOString(),
       };
     }
@@ -202,6 +204,7 @@ export class HomeStateStore {
         ? { acTargetTempC: patch.acTargetTempC }
         : {}),
       ...(patch.blindState !== undefined ? { blindState: patch.blindState } : {}),
+      revision: this.state.revision + 1,
       updatedAt: new Date().toISOString(),
     };
 
@@ -238,6 +241,7 @@ export class HomeStateStore {
     this.state = {
       ...this.state,
       roomTempC: nextTemp,
+      revision: this.state.revision + 1,
       updatedAt: new Date().toISOString(),
     };
 

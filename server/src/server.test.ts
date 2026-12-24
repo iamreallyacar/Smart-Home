@@ -212,7 +212,8 @@ describe('Slice 1 — Backend State, SQLite Persistence, Validation, Simulation 
       let buffer = '';
       const received: HomeState[] = [];
 
-      const readNextEvent = async (): Promise<HomeState> => {
+      const readNextEvent = async (timeoutMs = 3000): Promise<HomeState> => {
+        const deadline = Date.now() + timeoutMs;
         while (true) {
           const sepIndex = buffer.indexOf('\n\n');
           if (sepIndex !== -1) {
@@ -227,7 +228,19 @@ describe('Slice 1 — Backend State, SQLite Persistence, Validation, Simulation 
               return parsed;
             }
           }
-          const { value, done } = await reader.read();
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            throw new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`);
+          }
+          const { value, done } = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`)),
+                remaining,
+              ),
+            ),
+          ]);
           if (done) throw new Error('SSE stream closed unexpectedly');
           buffer += decoder.decode(value, { stream: true });
         }
@@ -256,6 +269,212 @@ describe('Slice 1 — Backend State, SQLite Persistence, Validation, Simulation 
 
       controller.abort();
       await reader.cancel().catch(() => {});
+    } finally {
+      await s.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs real-time simulation & keep-alive timers automatically and stops cleanly on close', async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const s = await startTestServer({
+      dbPath,
+      startSimulation: true,
+      tickIntervalMs: 30,
+      keepAliveIntervalMs: 40,
+      tempStepC: 0.5,
+    });
+    try {
+      const controller = new AbortController();
+      const res = await fetch(`${s.baseUrl}/api/events`, {
+        signal: controller.signal,
+      });
+      assert.equal(res.status, 200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let rawBuffer = '';
+      let sawKeepAlive = false;
+      let sawAutoTick = false;
+
+      // Turn AC on to 26C so the real interval timer ticks roomTempC down from 28C
+      const patchRes = await fetch(`${s.baseUrl}/api/state`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ acOn: true, acTargetTempC: 26 }),
+      });
+      assert.equal(patchRes.status, 200);
+
+      const deadline = Date.now() + 2000;
+      while ((!sawKeepAlive || !sawAutoTick) && Date.now() < deadline) {
+        const { value, done } = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Timed out waiting for real-timer SSE')), 1500),
+          ),
+        ]);
+        if (done) break;
+        rawBuffer += decoder.decode(value, { stream: true });
+        if (rawBuffer.includes(': keep-alive')) {
+          sawKeepAlive = true;
+        }
+        const frames = rawBuffer.split('\n\n');
+        rawBuffer = frames.pop() ?? '';
+        for (const frame of frames) {
+          const dataLine = frame.split('\n').find((l) => l.startsWith('data: '));
+          if (dataLine) {
+            const parsed = JSON.parse(dataLine.slice(6)) as HomeState;
+            if (parsed.roomTempC < 28) {
+              sawAutoTick = true;
+            }
+          }
+        }
+      }
+
+      assert.equal(sawAutoTick, true, 'expected automatic temperature tick over SSE');
+      assert.equal(sawKeepAlive, true, 'expected keep-alive comment over SSE');
+
+      controller.abort();
+      await reader.cancel().catch(() => {});
+    } finally {
+      await s.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('delivers current state to late SSE subscribers and isolates disconnects', async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const s = await startTestServer({ dbPath, startSimulation: false });
+    try {
+      // Mutate state before late subscriber connects
+      const patch1 = await fetch(`${s.baseUrl}/api/state`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lightOn: true, blindState: 'open' }),
+      });
+      assert.equal(patch1.status, 200);
+      const patchedState = (await patch1.json()) as HomeState;
+
+      // Connect two subscribers
+      const c1 = new AbortController();
+      const c2 = new AbortController();
+      const [res1, res2] = await Promise.all([
+        fetch(`${s.baseUrl}/api/events`, { signal: c1.signal }),
+        fetch(`${s.baseUrl}/api/events`, { signal: c2.signal }),
+      ]);
+      const r1 = res1.body!.getReader();
+      const r2 = res2.body!.getReader();
+      const dec = new TextDecoder();
+
+      const firstChunk2 = dec.decode((await r2.read()).value);
+      const dataLine2 = firstChunk2.split('\n').find((l) => l.startsWith('data: '));
+      assert.ok(dataLine2);
+      const lateInitial = JSON.parse(dataLine2.slice(6)) as HomeState;
+      assert.equal(lateInitial.lightOn, true);
+      assert.equal(lateInitial.blindState, 'open');
+      assert.equal(lateInitial.revision, patchedState.revision);
+
+      // Disconnect subscriber 1 abruptly, then broadcast another PATCH
+      c1.abort();
+      await r1.cancel().catch(() => {});
+
+      const patch2 = await fetch(`${s.baseUrl}/api/state`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lightOn: false }),
+      });
+      assert.equal(patch2.status, 200);
+
+      const nextChunk2 = dec.decode((await r2.read()).value);
+      const nextData2 = nextChunk2.split('\n').find((l) => l.startsWith('data: '));
+      assert.ok(nextData2);
+      const updated = JSON.parse(nextData2.slice(6)) as HomeState;
+      assert.equal(updated.lightOn, false);
+      assert.ok(updated.revision > patchedState.revision);
+
+      c2.abort();
+      await r2.cancel().catch(() => {});
+    } finally {
+      await s.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces atomic validation on mixed payloads, literal boundaries, and post-restart persistence', async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    try {
+      const s1 = await startTestServer({ dbPath, startSimulation: false });
+      try {
+        // Literal accepted boundaries: 16 and 30
+        const minRes = await fetch(`${s1.baseUrl}/api/state`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ acTargetTempC: 16 }),
+        });
+        assert.equal(minRes.status, 200);
+        assert.equal(((await minRes.json()) as HomeState).acTargetTempC, 16);
+
+        const maxRes = await fetch(`${s1.baseUrl}/api/state`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ acTargetTempC: 30 }),
+        });
+        assert.equal(maxRes.status, 200);
+        assert.equal(((await maxRes.json()) as HomeState).acTargetTempC, 30);
+
+        // Mixed valid + invalid payload must be rejected atomically
+        const mixedRes = await fetch(`${s1.baseUrl}/api/state`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lightOn: true, acTargetTempC: 30.5 }),
+        });
+        assert.equal(mixedRes.status, 400);
+
+        // Wrong content-type / empty body must return 400
+        const emptyRes = await fetch(`${s1.baseUrl}/api/state`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'text/plain' },
+          body: 'not json',
+        });
+        assert.equal(emptyRes.status, 400);
+      } finally {
+        await s1.stop();
+      }
+
+      // Reopen DB and verify mixed invalid payload did NOT persist lightOn: true
+      const s2 = await startTestServer({ dbPath, startSimulation: false });
+      try {
+        const res = await fetch(`${s2.baseUrl}/api/state`);
+        const restored = (await res.json()) as HomeState;
+        assert.equal(restored.lightOn, false);
+        assert.equal(restored.acTargetTempC, 30);
+        assert.equal(restored.roomTempC, 28);
+      } finally {
+        await s2.stop();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not expose wildcard CORS and blocks cross-origin PATCH requests', async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const s = await startTestServer({ dbPath, startSimulation: false });
+    try {
+      const getRes = await fetch(`${s.baseUrl}/api/state`, {
+        headers: { Origin: 'https://evil.example' },
+      });
+      assert.equal(getRes.status, 200);
+      assert.equal(getRes.headers.get('access-control-allow-origin'), null);
+
+      const patchRes = await fetch(`${s.baseUrl}/api/state`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ lightOn: true }),
+      });
+      assert.equal(patchRes.status, 403);
     } finally {
       await s.stop();
       fs.rmSync(dir, { recursive: true, force: true });
