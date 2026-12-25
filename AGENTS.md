@@ -4,7 +4,7 @@
 - **What:** Full-stack smart home web app (TypeScript, React, Three.js, Node.js, SQLite) pairing a control panel (`/panel`) with an isolated live 3D bedroom diorama (`/scene`).
 - **Play:** `./play`
 - **Verify:** `./verify`
-- **Diagrams:** `(not yet configured)`
+- **Diagrams:** `./diagrams`
 - **X-Ray:** `./xray`
 - **Layout:** `shared/` (shared types & constants), `server/` (Node.js + SQLite backend), `web/src/api/` (shared API client), `web/src/panel/` (isolated control panel), `web/src/scene/` (isolated 3D diorama), `REQUIREMENTS.md`
 
