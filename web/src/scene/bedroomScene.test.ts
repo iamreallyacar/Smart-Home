@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 import {
   buildBedroomDiorama,
   type BedroomSceneState,
@@ -171,6 +172,74 @@ describe('Slice 3 — 3D bedroom diorama visual state', () => {
     } finally {
       diorama.dispose();
       freshReference.dispose();
+    }
+  });
+
+  it('picks light, AC, and blind via raycasting (including open window for blind)', () => {
+    const diorama = buildBedroomDiorama();
+    try {
+      const projectObjectCenter = (name: string) => {
+        diorama.scene.updateMatrixWorld(true);
+        diorama.camera.updateMatrixWorld(true);
+        const obj = diorama.scene.getObjectByName(name);
+        assert.ok(obj, `expected scene object "${name}"`);
+        const center = new THREE.Box3().setFromObject(obj).getCenter(new THREE.Vector3());
+        center.project(diorama.camera);
+        return { x: center.x, y: center.y };
+      };
+
+      const lightPt = projectObjectCenter('light-bulb');
+      assert.equal(diorama.pickDevice(lightPt.x, lightPt.y), 'light');
+
+      const acPt = projectObjectCenter('air-conditioner');
+      assert.equal(diorama.pickDevice(acPt.x, acPt.y), 'ac');
+
+      // Closed blind is clickable (left side of window avoids the hanging pendant in the foreground)
+      diorama.applyState(makeState(false, false, 'closed'));
+      const blindPt = new THREE.Vector3(-2.35, 1.85, -2.6).project(diorama.camera);
+      assert.equal(diorama.pickDevice(blindPt.x, blindPt.y), 'blind');
+
+      // Open blind leaves window clickable so users can close it
+      diorama.applyState(makeState(false, false, 'open'));
+      assert.equal(diorama.pickDevice(blindPt.x, blindPt.y), 'blind');
+
+      // Empty corner outside the room returns null
+      assert.equal(diorama.pickDevice(-0.98, 0.98), null);
+
+      // Hover tracking round-trips cleanly
+      assert.equal(diorama.getHoveredDevice(), null);
+      diorama.setHoveredDevice('ac');
+      assert.equal(diorama.getHoveredDevice(), 'ac');
+      diorama.setHoveredDevice(null);
+      assert.equal(diorama.getHoveredDevice(), null);
+    } finally {
+      diorama.dispose();
+    }
+  });
+
+  it('smoothly animates toward target state without overshoot and settles', () => {
+    const diorama = buildBedroomDiorama();
+    try {
+      diorama.applyState(makeState(false, false, 'closed'));
+      const start = diorama.readVisuals();
+      const target = makeState(true, true, 'open');
+      diorama.setTargetState(target);
+
+      let keepGoing = diorama.stepAnimation(0.05);
+      const mid = diorama.readVisuals();
+      assert.equal(keepGoing, true);
+      assert.ok(mid.ceilingLightIntensity > start.ceilingLightIntensity);
+      assert.ok(mid.ceilingLightIntensity < 42);
+      assert.ok(mid.acLedEmissiveIntensity > start.acLedEmissiveIntensity);
+      assert.ok(mid.blindCoverageFraction < start.blindCoverageFraction);
+
+      for (let i = 0; i < 60 && keepGoing; i++) {
+        keepGoing = diorama.stepAnimation(0.05);
+      }
+      assert.equal(keepGoing, false);
+      assertVisualStateMatches(target, diorama.readVisuals());
+    } finally {
+      diorama.dispose();
     }
   });
 });

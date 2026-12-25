@@ -3,6 +3,8 @@ import type { HomeState } from '@smart-home/shared';
 
 export type BedroomSceneState = Pick<HomeState, 'lightOn' | 'acOn' | 'blindState'>;
 
+export type InteractiveDevice = 'light' | 'ac' | 'blind';
+
 export interface BedroomVisualReadout {
   ceilingLightIntensity: number;
   ambientIntensity: number;
@@ -16,6 +18,11 @@ export interface BedroomDiorama {
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
   applyState(state: BedroomSceneState): void;
+  setTargetState(state: BedroomSceneState): void;
+  stepAnimation(dtSeconds: number): boolean;
+  pickDevice(ndcX: number, ndcY: number): InteractiveDevice | null;
+  setHoveredDevice(device: InteractiveDevice | null): void;
+  getHoveredDevice(): InteractiveDevice | null;
   readVisuals(): BedroomVisualReadout;
   dispose(): void;
 }
@@ -51,6 +58,12 @@ const AC_LED_ON_INTENSITY = 2.6;
 const AC_LED_OFF_INTENSITY = 0.03;
 const AC_LED_GREEN = '#22c55e';
 const AC_LED_OFF_COLOR = '#475569';
+const ANIM_SPEED = 10;
+const HOVER_COLOR_LIGHT = '#fbbf24';
+const HOVER_COLOR_AC = '#38bdf8';
+const HOVER_COLOR_BLIND = '#93c5fd';
+const HOVER_EMISSIVE_LIGHT = 0.28;
+const HOVER_EMISSIVE_DEFAULT = 0.22;
 
 const CAMERA_TARGET = new THREE.Vector3(0.05, 1.5, -0.25);
 const CAMERA_BASE_POSITION = new THREE.Vector3(7.4, 5.4, 8.8);
@@ -449,6 +462,8 @@ export function buildBedroomDiorama(): BedroomDiorama {
 
   const shadeMaterial = new THREE.MeshStandardMaterial({
     color: '#efe4cf',
+    emissive: HOVER_COLOR_LIGHT,
+    emissiveIntensity: 0,
     roughness: 0.82,
     metalness: 0,
     side: THREE.DoubleSide,
@@ -486,28 +501,151 @@ export function buildBedroomDiorama(): BedroomDiorama {
     castShadow: false,
   });
 
+  // --- Interactive device tagging for raycasting ---
+  const interactiveMeshes: THREE.Object3D[] = [];
+  const tagDevice = (object: THREE.Object3D, device: InteractiveDevice) => {
+    object.userData.device = device;
+    interactiveMeshes.push(object);
+  };
+  tagDevice(fixtureRod, 'light');
+  tagDevice(shade, 'light');
+  tagDevice(bulb, 'light');
+  acGroup.traverse((object) => {
+    if (object instanceof THREE.Mesh) {
+      tagDevice(object, 'ac');
+    }
+  });
+  tagDevice(blindPanel, 'blind');
+  tagDevice(blindRail, 'blind');
+  const windowSky = windowGroup.getObjectByName('window-sky');
+  if (windowSky) {
+    tagDevice(windowSky, 'blind');
+  }
+
+  const raycaster = new THREE.Raycaster();
+  const pointerNdc = new THREE.Vector2();
+  let hoveredDevice: InteractiveDevice | null = null;
+
+  const setHoveredDevice = (device: InteractiveDevice | null): void => {
+    hoveredDevice = device;
+    shadeMaterial.emissive.set(HOVER_COLOR_LIGHT);
+    shadeMaterial.emissiveIntensity = device === 'light' ? HOVER_EMISSIVE_LIGHT : 0;
+
+    acBodyMaterial.emissive.set(HOVER_COLOR_AC);
+    acBodyMaterial.emissiveIntensity = device === 'ac' ? HOVER_EMISSIVE_DEFAULT : 0;
+
+    linenMaterial.emissive.set(HOVER_COLOR_BLIND);
+    linenMaterial.emissiveIntensity = device === 'blind' ? HOVER_EMISSIVE_DEFAULT : 0;
+  };
+
+  const getHoveredDevice = (): InteractiveDevice | null => hoveredDevice;
+
+  const pickDevice = (ndcX: number, ndcY: number): InteractiveDevice | null => {
+    scene.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
+    pointerNdc.set(ndcX, ndcY);
+    raycaster.setFromCamera(pointerNdc, camera);
+    const hits = raycaster.intersectObjects(interactiveMeshes, false);
+    for (const hit of hits) {
+      const device = hit.object.userData.device as InteractiveDevice | undefined;
+      if (device === 'light' || device === 'ac' || device === 'blind') {
+        return device;
+      }
+    }
+    return null;
+  };
+
+  // --- Animation state ---
+  let currentBlindHeight = BLIND_CLOSED_HEIGHT;
+  let targetState: BedroomSceneState = {
+    lightOn: false,
+    acOn: false,
+    blindState: 'closed',
+  };
+
+  const ambientOnColor = new THREE.Color('#ffe8c7');
+  const ambientOffColor = new THREE.Color('#9db3d1');
+  const bulbOnColor = new THREE.Color('#fff7e6');
+  const bulbOffColor = new THREE.Color('#cbd5e1');
+  const acLedOnColor = new THREE.Color(AC_LED_GREEN);
+  const acLedOffColor = new THREE.Color(AC_LED_OFF_COLOR);
+
+  const setBlindHeight = (height: number): void => {
+    currentBlindHeight = height;
+    blindPanel.scale.y = height;
+    blindPanel.position.y = BLIND_TOP_Y - height / 2;
+    blindRail.position.y = BLIND_TOP_Y - height - 0.02;
+  };
+
   const applyState = (state: BedroomSceneState): void => {
+    targetState = { ...state };
     ceilingLight.intensity = state.lightOn ? LIGHT_ON_POINT_INTENSITY : 0;
     ambientLight.intensity = state.lightOn
       ? LIGHT_ON_AMBIENT_INTENSITY
       : LIGHT_OFF_AMBIENT_INTENSITY;
-    ambientLight.color.set(state.lightOn ? '#ffe8c7' : '#9db3d1');
+    ambientLight.color.copy(state.lightOn ? ambientOnColor : ambientOffColor);
     bulbMaterial.emissiveIntensity = state.lightOn
       ? BULB_ON_EMISSIVE
       : BULB_OFF_EMISSIVE;
-    bulbMaterial.color.set(state.lightOn ? '#fff7e6' : '#cbd5e1');
+    bulbMaterial.color.copy(state.lightOn ? bulbOnColor : bulbOffColor);
 
-    acLedMaterial.color.set(state.acOn ? AC_LED_GREEN : AC_LED_OFF_COLOR);
-    acLedMaterial.emissive.set(state.acOn ? AC_LED_GREEN : AC_LED_OFF_COLOR);
+    acLedMaterial.color.copy(state.acOn ? acLedOnColor : acLedOffColor);
+    acLedMaterial.emissive.copy(state.acOn ? acLedOnColor : acLedOffColor);
     acLedMaterial.emissiveIntensity = state.acOn
       ? AC_LED_ON_INTENSITY
       : AC_LED_OFF_INTENSITY;
 
     const blindHeight =
       state.blindState === 'open' ? BLIND_OPEN_HEIGHT : BLIND_CLOSED_HEIGHT;
-    blindPanel.scale.y = blindHeight;
-    blindPanel.position.y = BLIND_TOP_Y - blindHeight / 2;
-    blindRail.position.y = BLIND_TOP_Y - blindHeight - 0.02;
+    setBlindHeight(blindHeight);
+  };
+
+  const setTargetState = (state: BedroomSceneState): void => {
+    targetState = { ...state };
+  };
+
+  const stepAnimation = (dtSeconds: number): boolean => {
+    const dt = Math.max(0, dtSeconds);
+    const alpha = Math.min(1, 1 - Math.exp(-dt * ANIM_SPEED));
+
+    const targetCeiling = targetState.lightOn ? LIGHT_ON_POINT_INTENSITY : 0;
+    const targetAmbient = targetState.lightOn
+      ? LIGHT_ON_AMBIENT_INTENSITY
+      : LIGHT_OFF_AMBIENT_INTENSITY;
+    const targetBulb = targetState.lightOn ? BULB_ON_EMISSIVE : BULB_OFF_EMISSIVE;
+    const targetAcLed = targetState.acOn ? AC_LED_ON_INTENSITY : AC_LED_OFF_INTENSITY;
+    const targetBlind =
+      targetState.blindState === 'open' ? BLIND_OPEN_HEIGHT : BLIND_CLOSED_HEIGHT;
+
+    const eps = 0.004;
+    const nextCeiling = THREE.MathUtils.lerp(ceilingLight.intensity, targetCeiling, alpha);
+    const nextAmbient = THREE.MathUtils.lerp(ambientLight.intensity, targetAmbient, alpha);
+    const nextBulb = THREE.MathUtils.lerp(bulbMaterial.emissiveIntensity, targetBulb, alpha);
+    const nextAcLed = THREE.MathUtils.lerp(acLedMaterial.emissiveIntensity, targetAcLed, alpha);
+    const nextBlind = THREE.MathUtils.lerp(currentBlindHeight, targetBlind, alpha);
+
+    ceilingLight.intensity = nextCeiling;
+    ambientLight.intensity = nextAmbient;
+    ambientLight.color.lerp(targetState.lightOn ? ambientOnColor : ambientOffColor, alpha);
+    bulbMaterial.emissiveIntensity = nextBulb;
+    bulbMaterial.color.lerp(targetState.lightOn ? bulbOnColor : bulbOffColor, alpha);
+    acLedMaterial.emissiveIntensity = nextAcLed;
+    acLedMaterial.color.lerp(targetState.acOn ? acLedOnColor : acLedOffColor, alpha);
+    acLedMaterial.emissive.lerp(targetState.acOn ? acLedOnColor : acLedOffColor, alpha);
+    setBlindHeight(nextBlind);
+
+    const settled =
+      Math.abs(nextCeiling - targetCeiling) < 0.05 &&
+      Math.abs(nextAmbient - targetAmbient) < eps &&
+      Math.abs(nextBulb - targetBulb) < eps &&
+      Math.abs(nextAcLed - targetAcLed) < eps &&
+      Math.abs(nextBlind - targetBlind) < eps;
+
+    if (settled) {
+      applyState(targetState);
+      return false;
+    }
+    return true;
   };
 
   const readVisuals = (): BedroomVisualReadout => ({
@@ -539,5 +677,16 @@ export function buildBedroomDiorama(): BedroomDiorama {
 
   applyState({ lightOn: false, acOn: false, blindState: 'closed' });
 
-  return { scene, camera, applyState, readVisuals, dispose };
+  return {
+    scene,
+    camera,
+    applyState,
+    setTargetState,
+    stepAnimation,
+    pickDevice,
+    setHoveredDevice,
+    getHoveredDevice,
+    readVisuals,
+    dispose,
+  };
 }

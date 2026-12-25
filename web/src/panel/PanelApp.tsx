@@ -1,20 +1,15 @@
-import { useEffect, useState } from 'react';
 import {
   AC_MAX_TEMP_C,
   AC_MIN_TEMP_C,
   DEFAULT_AMBIENT_TEMP_C,
   type HomeState,
-  type PatchHomeStateRequest,
 } from '@smart-home/shared';
-import {
-  fetchHomeState,
-  mergeHomeState,
-  patchHomeState,
-  subscribeHomeState,
-} from '../api/client';
+import { useHomeState } from '../api/useHomeState';
 import './panel.css';
 
-type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
+export interface PanelAppProps {
+  embedded?: boolean;
+}
 
 function describeThermostat(state: HomeState): string {
   if (state.acOn) {
@@ -32,71 +27,8 @@ function describeThermostat(state: HomeState): string {
   return `AC off — at ${DEFAULT_AMBIENT_TEMP_C.toFixed(1)}°C ambient`;
 }
 
-export function PanelApp() {
-  const [state, setState] = useState<HomeState | null>(null);
-  const [connection, setConnection] = useState<ConnectionStatus>('connecting');
-  const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    let sseConnected = false;
-
-    fetchHomeState()
-      .then((initial) => {
-        if (!active) return;
-        setState((prev) => mergeHomeState(prev, initial));
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (!active || sseConnected) return;
-        setConnection('disconnected');
-        setError(
-          err instanceof Error
-            ? `Backend unavailable: ${err.message}`
-            : 'Backend unavailable.',
-        );
-      });
-
-    const unsubscribe = subscribeHomeState({
-      onOpen: () => {
-        if (!active) return;
-        sseConnected = true;
-        setConnection('connected');
-        setError(null);
-      },
-      onState: (nextState) => {
-        if (!active) return;
-        sseConnected = true;
-        setState((prev) => mergeHomeState(prev, nextState));
-        setConnection('connected');
-      },
-      onError: () => {
-        if (!active) return;
-        sseConnected = false;
-        setConnection('disconnected');
-        setError('Lost live connection to backend. Retrying automatically...');
-      },
-    });
-
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
-
-  const updateState = async (patch: PatchHomeStateRequest) => {
-    setPending(true);
-    setError(null);
-    try {
-      const updated = await patchHomeState(patch);
-      setState((prev) => mergeHomeState(prev, updated));
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to update device.');
-    } finally {
-      setPending(false);
-    }
-  };
+export function PanelApp({ embedded = false }: PanelAppProps = {}) {
+  const { state, connection, error, updateState, dismissError } = useHomeState();
 
   const adjustTargetTemp = (delta: number) => {
     if (!state) return;
@@ -117,7 +49,7 @@ export function PanelApp() {
         : 'Disconnected — retrying...';
 
   return (
-    <main className="panel-page">
+    <main className={`panel-page ${embedded ? 'panel-page--embedded' : ''}`}>
       <header className="panel-header">
         <div>
           <h1 className="panel-title">Bedroom Control Panel</h1>
@@ -141,7 +73,7 @@ export function PanelApp() {
           <button
             type="button"
             className="error-dismiss"
-            onClick={() => setError(null)}
+            onClick={dismissError}
           >
             Dismiss
           </button>
@@ -174,7 +106,6 @@ export function PanelApp() {
             <button
               type="button"
               className={`toggle-btn ${state.lightOn ? 'toggle-btn--on' : ''}`}
-              disabled={pending}
               onClick={() => void updateState({ lightOn: !state.lightOn })}
             >
               {state.lightOn ? 'Turn Light Off' : 'Turn Light On'}
@@ -200,7 +131,6 @@ export function PanelApp() {
             <button
               type="button"
               className={`toggle-btn ${state.acOn ? 'toggle-btn--on' : ''}`}
-              disabled={pending}
               onClick={() => void updateState({ acOn: !state.acOn })}
             >
               {state.acOn ? 'Turn AC Off' : 'Turn AC On'}
@@ -217,7 +147,7 @@ export function PanelApp() {
                     type="button"
                     className="step-btn"
                     aria-label="Decrease target temperature"
-                    disabled={pending || state.acTargetTempC <= AC_MIN_TEMP_C}
+                    disabled={state.acTargetTempC <= AC_MIN_TEMP_C}
                     onClick={() => adjustTargetTemp(-0.5)}
                   >
                     −
@@ -226,7 +156,7 @@ export function PanelApp() {
                     type="button"
                     className="step-btn"
                     aria-label="Increase target temperature"
-                    disabled={pending || state.acTargetTempC >= AC_MAX_TEMP_C}
+                    disabled={state.acTargetTempC >= AC_MAX_TEMP_C}
                     onClick={() => adjustTargetTemp(0.5)}
                   >
                     +
@@ -264,7 +194,6 @@ export function PanelApp() {
             <button
               type="button"
               className={`toggle-btn ${state.blindState === 'open' ? 'toggle-btn--on' : ''}`}
-              disabled={pending}
               onClick={() =>
                 void updateState({
                   blindState: state.blindState === 'open' ? 'closed' : 'open',

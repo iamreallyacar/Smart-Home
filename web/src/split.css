@@ -1,0 +1,101 @@
+.split-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+  background: #0b1220;
+}
+
+.split-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.65rem 1.25rem;
+  background: #0f172a;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  flex-shrink: 0;
+}
+
+.split-brand {
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.split-links {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.split-link {
+  padding: 0.3rem 0.7rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: #cbd5e1;
+  text-decoration: none;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.split-link:hover {
+  background: rgba(148, 163, 184, 0.16);
+  color: #ffffff;
+}
+
+.split-link--active {
+  background: rgba(56, 189, 248, 0.18);
+  color: #bae6fd;
+}
+
+.split-body {
+  display: grid;
+  grid-template-columns: minmax(340px, 440px) 1fr;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.split-pane {
+  min-width: 0;
+  min-height: 0;
+}
+
+.split-pane--panel {
+  overflow-y: auto;
+  background: #f4f6f8;
+  border-right: 1px solid rgba(148, 163, 184, 0.24);
+}
+
+.split-pane--scene {
+  position: relative;
+  overflow: hidden;
+}
+
+@media (max-width: 900px) {
+  .split-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow: auto;
+  }
+
+  .split-body {
+    grid-template-columns: 1fr;
+    overflow: visible;
+  }
+
+  .split-pane--panel {
+    overflow: visible;
+    border-right: none;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.24);
+  }
+
+  .split-pane--scene {
+    height: 62vh;
+    min-height: 360px;
+  }
+}

@@ -55,9 +55,9 @@ Give a resident or live-demo visitor a self-contained smart home web app for one
 - [x] Cover multi-session isolation, concurrent updates across sessions, and idle session TTL pruning with automated tests (including a deterministic-seed fuzz/chaos test).
 
 ### Slice 5 — Split-View Landing (`/`), Clickable 3D & UI Resilience
-- [ ] Route `/` to a side-by-side split view pairing the Control Panel and 3D Bedroom Diorama while keeping standalone `/panel` and `/scene` routes working and preserving strict `web/src/panel/` ↔ `web/src/scene/` module isolation.
-- [ ] Make the 3D Room Light, Air Conditioner, and Blind clickable via raycasting with subtle hover highlights and smooth animations, sending all state changes strictly through `web/src/api/`.
-- [ ] Add optimistic UI updates with automatic rollback and clear error feedback when a `PATCH` fails, and ensure SSE reconnects cleanly catch up using monotonic `revision` guards.
+- [x] Route `/` to a side-by-side split view pairing the Control Panel and 3D Bedroom Diorama while keeping standalone `/panel` and `/scene` routes working and preserving strict `web/src/panel/` ↔ `web/src/scene/` module isolation.
+- [x] Make the 3D Room Light, Air Conditioner, and Blind clickable via raycasting with subtle hover highlights and smooth animations, sending all state changes strictly through `web/src/api/`.
+- [x] Add optimistic UI updates with automatic rollback and clear error feedback when a `PATCH` fails, and ensure SSE reconnects cleanly catch up using monotonic `revision` guards.
 
 ### Slice 6 — CI, Browser Smoke Test, README & Live Deployment
 - [ ] Add a GitHub Actions workflow running `./verify` and a fast headless Playwright browser smoke test on push/PR, and display a passing CI badge in `README.md`.

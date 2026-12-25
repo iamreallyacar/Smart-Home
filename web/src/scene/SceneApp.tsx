@@ -1,37 +1,55 @@
 import { useEffect, useRef, useState } from 'react';
 import type { HomeState } from '@smart-home/shared';
-import {
-  fetchHomeState,
-  mergeHomeState,
-  subscribeHomeState,
-} from '../api/client';
+import { useHomeState } from '../api/useHomeState';
+import type { InteractiveDevice } from './bedroomScene';
 import { mountBedroomViewport, type BedroomViewport } from './bedroomViewport';
 import './scene.css';
 
-type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
+export interface SceneAppProps {
+  embedded?: boolean;
+}
 
-export function SceneApp() {
+export function SceneApp({ embedded = false }: SceneAppProps = {}) {
+  const { state, connection, error, updateState, dismissError } = useHomeState();
   const mountRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<BedroomViewport | null>(null);
   const stateRef = useRef<HomeState | null>(null);
-  const [state, setState] = useState<HomeState | null>(null);
-  const [connection, setConnection] = useState<ConnectionStatus>('connecting');
-  const [error, setError] = useState<string | null>(null);
+  const updateStateRef = useRef(updateState);
+  const hasSnappedRef = useRef(false);
   const [renderError, setRenderError] = useState<string | null>(null);
 
   stateRef.current = state;
+  updateStateRef.current = updateState;
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
+    const handleDeviceClick = (device: InteractiveDevice) => {
+      const current = stateRef.current;
+      if (!current) return;
+      if (device === 'light') {
+        void updateStateRef.current({ lightOn: !current.lightOn });
+      } else if (device === 'ac') {
+        void updateStateRef.current({ acOn: !current.acOn });
+      } else if (device === 'blind') {
+        void updateStateRef.current({
+          blindState: current.blindState === 'open' ? 'closed' : 'open',
+        });
+      }
+    };
+
     try {
-      const viewport = mountBedroomViewport(container);
+      const viewport = mountBedroomViewport(container, {
+        onDeviceClick: handleDeviceClick,
+      });
       viewportRef.current = viewport;
       if (stateRef.current) {
         viewport.applyState(stateRef.current);
+        hasSnappedRef.current = true;
       }
       return () => {
+        hasSnappedRef.current = false;
         viewportRef.current = null;
         viewport.dispose();
       };
@@ -44,57 +62,14 @@ export function SceneApp() {
   }, []);
 
   useEffect(() => {
-    if (state) {
-      viewportRef.current?.applyState(state);
+    if (!state || !viewportRef.current) return;
+    if (!hasSnappedRef.current) {
+      viewportRef.current.applyState(state);
+      hasSnappedRef.current = true;
+    } else {
+      viewportRef.current.setTargetState(state);
     }
   }, [state]);
-
-  useEffect(() => {
-    let active = true;
-    let sseConnected = false;
-
-    fetchHomeState()
-      .then((initial) => {
-        if (!active) return;
-        setState((prev) => mergeHomeState(prev, initial));
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (!active || sseConnected) return;
-        setConnection('disconnected');
-        setError(
-          err instanceof Error
-            ? `Backend unavailable: ${err.message}`
-            : 'Backend unavailable.',
-        );
-      });
-
-    const unsubscribe = subscribeHomeState({
-      onOpen: () => {
-        if (!active) return;
-        sseConnected = true;
-        setConnection('connected');
-        setError(null);
-      },
-      onState: (nextState) => {
-        if (!active) return;
-        sseConnected = true;
-        setState((prev) => mergeHomeState(prev, nextState));
-        setConnection('connected');
-      },
-      onError: () => {
-        if (!active) return;
-        sseConnected = false;
-        setConnection('disconnected');
-        setError('Lost live connection to backend. Retrying automatically...');
-      },
-    });
-
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
 
   const statusLabel =
     connection === 'connected'
@@ -104,19 +79,19 @@ export function SceneApp() {
         : 'Disconnected — retrying...';
 
   return (
-    <main className="scene-page">
+    <main className={`scene-page ${embedded ? 'scene-page--embedded' : ''}`}>
       <div
         ref={mountRef}
         className="scene-viewport"
         role="img"
-        aria-label="Live 3D bedroom diorama with room light, air conditioner, and window blind"
+        aria-label="Interactive 3D bedroom diorama with clickable room light, air conditioner, and window blind"
       />
       <header className="scene-overlay">
         <div className="scene-overlay__top">
           <div>
             <h1 className="scene-title">Bedroom Diorama</h1>
             <p className="scene-subtitle">
-              Read-only live view · control devices from <code>/panel</code>
+              Click the light, AC, or blind in 3D to toggle
             </p>
           </div>
           <span
@@ -131,7 +106,14 @@ export function SceneApp() {
 
         {error && (
           <div className="scene-error" role="alert">
-            {error}
+            <span>{error}</span>
+            <button
+              type="button"
+              className="scene-error-dismiss"
+              onClick={dismissError}
+            >
+              Dismiss
+            </button>
           </div>
         )}
         {renderError && (

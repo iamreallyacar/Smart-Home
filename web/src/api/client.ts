@@ -10,6 +10,88 @@ export function mergeHomeState(
   return incoming;
 }
 
+export interface PendingMutation {
+  id: number;
+  patch: PatchHomeStateRequest;
+}
+
+export interface OptimisticHomeState {
+  confirmed: HomeState | null;
+  pending: PendingMutation[];
+  nextMutationId: number;
+}
+
+export function createOptimisticHomeState(
+  initial: HomeState | null = null,
+): OptimisticHomeState {
+  return {
+    confirmed: initial,
+    pending: [],
+    nextMutationId: 1,
+  };
+}
+
+export function projectHomeState(store: OptimisticHomeState): HomeState | null {
+  if (!store.confirmed) {
+    return null;
+  }
+  let projected: HomeState = store.confirmed;
+  for (const mutation of store.pending) {
+    projected = {
+      ...projected,
+      ...mutation.patch,
+    };
+  }
+  return projected;
+}
+
+export function receiveServerState(
+  store: OptimisticHomeState,
+  incoming: HomeState,
+): OptimisticHomeState {
+  return {
+    ...store,
+    confirmed: mergeHomeState(store.confirmed, incoming),
+  };
+}
+
+export function beginOptimisticMutation(
+  store: OptimisticHomeState,
+  patch: PatchHomeStateRequest,
+): { store: OptimisticHomeState; id: number } {
+  const id = store.nextMutationId;
+  return {
+    id,
+    store: {
+      ...store,
+      pending: [...store.pending, { id, patch }],
+      nextMutationId: id + 1,
+    },
+  };
+}
+
+export function resolveOptimisticMutation(
+  store: OptimisticHomeState,
+  id: number,
+  incoming: HomeState,
+): OptimisticHomeState {
+  return {
+    ...store,
+    confirmed: mergeHomeState(store.confirmed, incoming),
+    pending: store.pending.filter((m) => m.id !== id),
+  };
+}
+
+export function rollbackOptimisticMutation(
+  store: OptimisticHomeState,
+  id: number,
+): OptimisticHomeState {
+  return {
+    ...store,
+    pending: store.pending.filter((m) => m.id !== id),
+  };
+}
+
 export async function fetchHomeState(): Promise<HomeState> {
   const res = await fetch('/api/state');
   if (!res.ok) {
