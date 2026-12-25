@@ -9,6 +9,7 @@ import {
   patchHomeState,
   projectHomeState,
   receiveServerState,
+  reconcileServerSnapshot,
   resolveOptimisticMutation,
   rollbackOptimisticMutation,
   subscribeHomeState,
@@ -238,5 +239,35 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
 
     assert.equal(store.pending.length, 0);
     assert.deepEqual(projectHomeState(store), serverState);
+  });
+
+  it('reconciles SSE reconnect snapshots and subsequent PATCH responses after a server restart resets revision to 0', () => {
+    // Client is at pre-restart revision 5
+    const preRestart = makeHomeState({ lightOn: true, roomTempC: 24, revision: 5 });
+    let store = createOptimisticHomeState(preRestart);
+
+    // Server restarts -> SSE reconnect delivers authoritative snapshot at revision 0
+    const reconnectSnap = makeHomeState({ lightOn: true, roomTempC: 28, revision: 0 });
+    store = reconcileServerSnapshot(store, reconnectSnap);
+    assert.deepEqual(projectHomeState(store), reconnectSnap);
+
+    // User toggles light off -> server responds with revision 1
+    const started = beginOptimisticMutation(store, { lightOn: false }, 42);
+    store = started.store;
+    assert.equal(started.id, 42);
+    assert.equal(projectHomeState(store)?.lightOn, false);
+
+    const afterPatch = makeHomeState({ lightOn: false, roomTempC: 28, revision: 1 });
+    store = resolveOptimisticMutation(store, started.id, afterPatch);
+    assert.deepEqual(projectHomeState(store), afterPatch);
+    assert.equal(store.pending.length, 0);
+
+    // If a PATCH races ahead of SSE reconnect after server restart, allowRevisionReset accepts rev 1
+    let racingStore = createOptimisticHomeState(preRestart);
+    const racing = beginOptimisticMutation(racingStore, { lightOn: false }, 99);
+    racingStore = resolveOptimisticMutation(racing.store, racing.id, afterPatch, {
+      allowRevisionReset: true,
+    });
+    assert.deepEqual(projectHomeState(racingStore), afterPatch);
   });
 });

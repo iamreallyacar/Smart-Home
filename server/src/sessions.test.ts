@@ -197,6 +197,20 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
       const missingApi = await fetch(`${s.baseUrl}/api/does-not-exist`);
       assert.equal(missingApi.status, 404);
       assert.match(missingApi.headers.get('content-type') ?? '', /application\/json/);
+
+      // Non-SPA unknown paths return 404 and do not mint session cookies or DB rows
+      for (const badPath of ['/robots.txt', '/favicon.ico', '/wp-login.php']) {
+        const res = await fetch(`${s.baseUrl}${badPath}`);
+        assert.equal(res.status, 404, `expected 404 for ${badPath}`);
+        assert.equal(res.headers.get('set-cookie'), null, `expected no cookie for ${badPath}`);
+      }
+
+      // Cookie-less GET / issues a cookie without eagerly writing to SQLite before API use
+      assert.equal(s.instance.store.hasSessionInDb(sid), true); // touched when returning visitor visited /scene
+      const freshRes = await fetch(`${s.baseUrl}/`);
+      const freshSid = extractCookieValue(freshRes.headers.get('set-cookie'), SESSION_COOKIE_NAME);
+      assert.ok(freshSid);
+      assert.equal(s.instance.store.hasSessionInDb(freshSid), false);
     } finally {
       await s.stop();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -364,6 +378,23 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
         }),
         200,
       );
+      // Downgraded http:// Origin on an HTTPS request must be rejected
+      assert.equal(
+        await sendPatchWithHeaders({
+          Host: 'demo.example.com',
+          'X-Forwarded-Proto': 'https',
+          Origin: 'http://demo.example.com',
+        }),
+        403,
+      );
+      assert.equal(
+        await sendPatchWithHeaders({
+          Host: 'demo.example.com',
+          'X-Forwarded-Proto': 'https',
+          Origin: 'https://demo.example.com',
+        }),
+        200,
+      );
     } finally {
       await s.stop();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -409,8 +440,12 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
         await liveReader.close();
       }
 
-      // After SSE disconnects, allow the server socket 'close' event to settle,
-      // then verify liveSid becomes eligible for pruning
+      // After SSE disconnects, last_seen_at is refreshed so a brief reconnect is NOT pruned immediately
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(s.instance.pruneIdleSessions(Date.now()), []);
+      assert.equal(s.instance.store.hasSessionInDb(liveSid), true);
+
+      // Once TTL elapses after SSE disconnect, verify liveSid becomes eligible for pruning
       let prunedAfterClose: string[] = [];
       const deadline = Date.now() + 500;
       while (Date.now() < deadline) {

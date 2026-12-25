@@ -391,10 +391,6 @@ export class HomeStateStore {
     return results;
   }
 
-  getActiveSessionIds(): string[] {
-    return Array.from(this.sessions.keys());
-  }
-
   hasSessionInDb(sessionId: string): boolean {
     const row = this.db
       .prepare('SELECT 1 FROM appliance_state WHERE session_id = ?')

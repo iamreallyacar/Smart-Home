@@ -224,6 +224,12 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
       }
       const host = req.headers.host;
       if (typeof host === 'string' && host.length > 0 && parsed.host === host) {
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return false;
+        }
+        if (isSecureRequest(req) && parsed.protocol !== 'https:') {
+          return false;
+        }
         return true;
       }
       return false;
@@ -295,8 +301,14 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
       `data: ${JSON.stringify(store.getState(sessionId))}\n\n`,
     );
 
+    let closed = false;
     const onClose = () => {
+      if (closed) return;
+      closed = true;
       removeSseClient(sessionId, res);
+      if (!isClosing) {
+        store.touchSession(sessionId);
+      }
     };
     req.on('close', onClose);
     res.on('error', onClose);
@@ -308,23 +320,33 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   });
 
   // Serve built SPA in production mode (or when staticDir is provided)
+  const spaRoutes = new Set(['/', '/panel', '/scene']);
   if (resolvedStaticDir && fs.existsSync(resolvedStaticDir)) {
     const indexPath = path.join(resolvedStaticDir, 'index.html');
     app.use(express.static(resolvedStaticDir, { index: false }));
 
     if (fs.existsSync(indexPath)) {
       app.get('/{*splat}', (req, res) => {
-        let sessionId = getValidSessionCookie(req);
-        if (!sessionId) {
-          sessionId = generateSessionId();
-          setSessionCookie(req, res, sessionId);
+        const normalizedPath =
+          req.path.length > 1 ? req.path.replace(/\/+$/, '') : req.path;
+        if (!spaRoutes.has(normalizedPath)) {
+          res.status(404).type('text/plain').send('Not found.');
+          return;
         }
-        store.touchSession(sessionId);
+
+        const existingSessionId = getValidSessionCookie(req);
+        if (existingSessionId) {
+          store.touchSession(existingSessionId);
+        } else {
+          const newSessionId = generateSessionId();
+          setSessionCookie(req, res, newSessionId);
+        }
         res.sendFile(indexPath);
       });
     }
   }
 
+  let isClosing = false;
   let simTimer: NodeJS.Timeout | undefined;
   let keepAliveTimer: NodeJS.Timeout | undefined;
   let pruneTimer: NodeJS.Timeout | undefined;
@@ -344,6 +366,7 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   }
 
   const close = () => {
+    isClosing = true;
     if (simTimer) clearInterval(simTimer);
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     if (pruneTimer) clearInterval(pruneTimer);

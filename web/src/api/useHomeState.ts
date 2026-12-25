@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HomeState, PatchHomeStateRequest } from '@smart-home/shared';
 import {
   beginOptimisticMutation,
@@ -7,6 +7,7 @@ import {
   projectHomeState,
   patchHomeState,
   receiveServerState,
+  reconcileServerSnapshot,
   resolveOptimisticMutation,
   rollbackOptimisticMutation,
   subscribeHomeState,
@@ -19,7 +20,6 @@ export interface UseHomeStateResult {
   state: HomeState | null;
   connection: ConnectionStatus;
   error: string | null;
-  hasPendingMutations: boolean;
   updateState: (patch: PatchHomeStateRequest) => Promise<void>;
   dismissError: () => void;
 }
@@ -30,19 +30,23 @@ export function useHomeState(): UseHomeStateResult {
   );
   const [connection, setConnection] = useState<ConnectionStatus>('connecting');
   const [error, setError] = useState<string | null>(null);
+  const activeRef = useRef(true);
+  const needsResyncRef = useRef(false);
+  const nextMutationIdRef = useRef(1);
+  const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
-    let active = true;
+    activeRef.current = true;
     let sseConnected = false;
 
     fetchHomeState()
       .then((initial) => {
-        if (!active) return;
+        if (!activeRef.current) return;
         setStore((prev) => receiveServerState(prev, initial));
         setError(null);
       })
       .catch((err: unknown) => {
-        if (!active || sseConnected) return;
+        if (!activeRef.current || sseConnected) return;
         setConnection('disconnected');
         setError(
           err instanceof Error
@@ -53,51 +57,67 @@ export function useHomeState(): UseHomeStateResult {
 
     const unsubscribe = subscribeHomeState({
       onOpen: () => {
-        if (!active) return;
+        if (!activeRef.current) return;
         sseConnected = true;
         setConnection('connected');
         setError(null);
       },
       onState: (nextState) => {
-        if (!active) return;
+        if (!activeRef.current) return;
         sseConnected = true;
-        setStore((prev) => receiveServerState(prev, nextState));
+        const shouldReconcile = needsResyncRef.current;
+        needsResyncRef.current = false;
+        setStore((prev) =>
+          shouldReconcile
+            ? reconcileServerSnapshot(prev, nextState)
+            : receiveServerState(prev, nextState),
+        );
         setConnection('connected');
       },
       onError: () => {
-        if (!active) return;
+        if (!activeRef.current) return;
         sseConnected = false;
+        needsResyncRef.current = true;
         setConnection('disconnected');
         setError('Lost live connection to backend. Retrying automatically...');
       },
     });
 
     return () => {
-      active = false;
+      activeRef.current = false;
       unsubscribe();
     };
   }, []);
 
-  const updateState = useCallback(async (patch: PatchHomeStateRequest) => {
-    let mutationId = -1;
+  const updateState = useCallback((patch: PatchHomeStateRequest) => {
+    const mutationId = nextMutationIdRef.current++;
     setError(null);
-    setStore((prev) => {
-      const started = beginOptimisticMutation(prev, patch);
-      mutationId = started.id;
-      return started.store;
+    setStore((prev) => beginOptimisticMutation(prev, patch, mutationId).store);
+
+    const run = patchQueueRef.current.then(async () => {
+      try {
+        const updated = await patchHomeState(patch);
+        if (!activeRef.current) return;
+        const allowRevisionReset = needsResyncRef.current;
+        needsResyncRef.current = false;
+        setStore((prev) =>
+          resolveOptimisticMutation(prev, mutationId, updated, {
+            allowRevisionReset,
+          }),
+        );
+      } catch (err: unknown) {
+        if (!activeRef.current) return;
+        setStore((prev) => rollbackOptimisticMutation(prev, mutationId));
+        setError(
+          err instanceof Error
+            ? `${err.message} — reverted to last confirmed state.`
+            : 'Failed to update device — reverted to last confirmed state.',
+        );
+      }
     });
 
-    try {
-      const updated = await patchHomeState(patch);
-      setStore((prev) => resolveOptimisticMutation(prev, mutationId, updated));
-    } catch (err: unknown) {
-      setStore((prev) => rollbackOptimisticMutation(prev, mutationId));
-      setError(
-        err instanceof Error
-          ? `${err.message} — reverted to last confirmed state.`
-          : 'Failed to update device — reverted to last confirmed state.',
-      );
-    }
+    patchQueueRef.current = run;
+    return run;
   }, []);
 
   const dismissError = useCallback(() => {
@@ -108,7 +128,6 @@ export function useHomeState(): UseHomeStateResult {
     state: projectHomeState(store),
     connection,
     error,
-    hasPendingMutations: store.pending.length > 0,
     updateState,
     dismissError,
   };

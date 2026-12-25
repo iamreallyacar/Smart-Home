@@ -12,11 +12,9 @@
   },
   "dependencies": {
     "@smart-home/shared": "*",
-    "cors": "^2.8.5",
     "express": "^5.1.0"
   },
   "devDependencies": {
-    "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
     "@types/node": "^22.15.0",
     "tsx": "^4.19.3"

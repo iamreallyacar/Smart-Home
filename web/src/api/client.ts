@@ -55,17 +55,28 @@ export function receiveServerState(
   };
 }
 
+export function reconcileServerSnapshot(
+  store: OptimisticHomeState,
+  incoming: HomeState,
+): OptimisticHomeState {
+  return {
+    ...store,
+    confirmed: incoming,
+  };
+}
+
 export function beginOptimisticMutation(
   store: OptimisticHomeState,
   patch: PatchHomeStateRequest,
+  explicitId?: number,
 ): { store: OptimisticHomeState; id: number } {
-  const id = store.nextMutationId;
+  const id = explicitId ?? store.nextMutationId;
   return {
     id,
     store: {
       ...store,
       pending: [...store.pending, { id, patch }],
-      nextMutationId: id + 1,
+      nextMutationId: Math.max(store.nextMutationId, id + 1),
     },
   };
 }
@@ -74,10 +85,13 @@ export function resolveOptimisticMutation(
   store: OptimisticHomeState,
   id: number,
   incoming: HomeState,
+  options?: { allowRevisionReset?: boolean },
 ): OptimisticHomeState {
   return {
     ...store,
-    confirmed: mergeHomeState(store.confirmed, incoming),
+    confirmed: options?.allowRevisionReset
+      ? incoming
+      : mergeHomeState(store.confirmed, incoming),
     pending: store.pending.filter((m) => m.id !== id),
   };
 }
