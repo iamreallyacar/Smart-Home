@@ -1,4 +1,12 @@
-import type { HomeState, PatchHomeStateRequest } from '@smart-home/shared';
+import type {
+  AcPatch,
+  BlindPatch,
+  Device,
+  DevicePatch,
+  DimmableLightPatch,
+  DoorSensorPatch,
+  HomeState,
+} from '@smart-home/shared';
 
 export function mergeHomeState(
   current: HomeState | null,
@@ -12,7 +20,8 @@ export function mergeHomeState(
 
 export interface PendingMutation {
   id: number;
-  patch: PatchHomeStateRequest;
+  deviceId: string;
+  patch: DevicePatch;
 }
 
 export interface OptimisticHomeState {
@@ -31,18 +40,56 @@ export function createOptimisticHomeState(
   };
 }
 
+function applyOptimisticPatch(device: Device, patch: DevicePatch): Device {
+  if (device.type === 'light_dimmable') {
+    const p = patch as DimmableLightPatch;
+    return {
+      ...device,
+      ...(p.on !== undefined ? { on: p.on } : {}),
+      ...(p.brightness !== undefined ? { brightness: p.brightness } : {}),
+    };
+  }
+  if (device.type === 'ac') {
+    const p = patch as AcPatch;
+    return {
+      ...device,
+      ...(p.on !== undefined ? { on: p.on } : {}),
+      ...(p.targetTempC !== undefined ? { targetTempC: p.targetTempC } : {}),
+    };
+  }
+  if (device.type === 'blind') {
+    const p = patch as BlindPatch;
+    return {
+      ...device,
+      ...(p.state !== undefined ? { state: p.state } : {}),
+    };
+  }
+  const p = patch as DoorSensorPatch;
+  return {
+    ...device,
+    ...(p.state !== undefined ? { state: p.state } : {}),
+  };
+}
+
 export function projectHomeState(store: OptimisticHomeState): HomeState | null {
   if (!store.confirmed) {
     return null;
   }
-  let projected: HomeState = store.confirmed;
-  for (const mutation of store.pending) {
-    projected = {
-      ...projected,
-      ...mutation.patch,
-    };
+  if (store.pending.length === 0) {
+    return store.confirmed;
   }
-  return projected;
+  let devices = store.confirmed.devices;
+  for (const mutation of store.pending) {
+    const idx = devices.findIndex((d) => d.id === mutation.deviceId);
+    if (idx === -1) continue;
+    devices = devices.map((device, i) =>
+      i === idx ? applyOptimisticPatch(device, mutation.patch) : device,
+    );
+  }
+  return {
+    ...store.confirmed,
+    devices,
+  };
 }
 
 export function receiveServerState(
@@ -67,7 +114,8 @@ export function reconcileServerSnapshot(
 
 export function beginOptimisticMutation(
   store: OptimisticHomeState,
-  patch: PatchHomeStateRequest,
+  deviceId: string,
+  patch: DevicePatch,
   explicitId?: number,
 ): { store: OptimisticHomeState; id: number } {
   const id = explicitId ?? store.nextMutationId;
@@ -75,7 +123,7 @@ export function beginOptimisticMutation(
     id,
     store: {
       ...store,
-      pending: [...store.pending, { id, patch }],
+      pending: [...store.pending, { id, deviceId, patch }],
       nextMutationId: Math.max(store.nextMutationId, id + 1),
     },
   };
@@ -107,17 +155,18 @@ export function rollbackOptimisticMutation(
 }
 
 export async function fetchHomeState(): Promise<HomeState> {
-  const res = await fetch('/api/state');
+  const res = await fetch('/api/home');
   if (!res.ok) {
-    throw new Error(`Failed to fetch state (${res.status})`);
+    throw new Error(`Failed to fetch home state (${res.status})`);
   }
   return (await res.json()) as HomeState;
 }
 
-export async function patchHomeState(
-  patch: PatchHomeStateRequest,
+export async function patchDeviceState(
+  deviceId: string,
+  patch: DevicePatch,
 ): Promise<HomeState> {
-  const res = await fetch('/api/state', {
+  const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),

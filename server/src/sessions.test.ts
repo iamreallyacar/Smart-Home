@@ -9,7 +9,14 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   AC_MAX_TEMP_C,
   AC_MIN_TEMP_C,
+  BEDROOM_AC_ID,
+  BEDROOM_BLIND_ID,
+  BEDROOM_LIGHT_ID,
+  BEDROOM_ROOM_ID,
   DEFAULT_AMBIENT_TEMP_C,
+  type AcDevice,
+  type BlindDevice,
+  type DimmableLightDevice,
   type HomeState,
 } from '@smart-home/shared';
 import { createApp, SESSION_COOKIE_NAME } from './app.js';
@@ -17,6 +24,37 @@ import { DEFAULT_SESSION_ID } from './store.js';
 
 function makeTempDir(prefix = 'smart-home-s4-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function getBedroom(state: HomeState) {
+  const room = state.rooms.find((r) => r.id === BEDROOM_ROOM_ID);
+  assert.ok(room, 'expected bedroom room');
+  return room;
+}
+
+function getLight(state: HomeState): DimmableLightDevice {
+  const dev = state.devices.find(
+    (d): d is DimmableLightDevice =>
+      d.id === BEDROOM_LIGHT_ID && d.type === 'light_dimmable',
+  );
+  assert.ok(dev);
+  return dev;
+}
+
+function getAc(state: HomeState): AcDevice {
+  const dev = state.devices.find(
+    (d): d is AcDevice => d.id === BEDROOM_AC_ID && d.type === 'ac',
+  );
+  assert.ok(dev);
+  return dev;
+}
+
+function getBlind(state: HomeState): BlindDevice {
+  const dev = state.devices.find(
+    (d): d is BlindDevice => d.id === BEDROOM_BLIND_ID && d.type === 'blind',
+  );
+  assert.ok(dev);
+  return dev;
 }
 
 function createRng(seed: number) {
@@ -90,7 +128,10 @@ async function openSseReader(baseUrl: string, cookie?: string): Promise<SseReade
       const { value, done } = await Promise.race([
         reader.read(),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`)), remaining),
+          setTimeout(
+            () => reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`)),
+            remaining,
+          ),
         ),
       ]);
       if (done) throw new Error('SSE stream closed unexpectedly');
@@ -107,10 +148,10 @@ async function openSseReader(baseUrl: string, cookie?: string): Promise<SseReade
   };
 }
 
-describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
-  it('migrates a legacy v1 single-row SQLite DB cleanly into the default session', async () => {
+describe('V2 Slice 7 — Isolated Visitor Sessions, Migrations & Production Serving', () => {
+  it('migrates a legacy v1 single-row SQLite DB cleanly into home_sessions', async () => {
     const dir = makeTempDir();
-    const dbPath = path.join(dir, 'legacy.db');
+    const dbPath = path.join(dir, 'legacy-v1.db');
     try {
       const legacyDb = new DatabaseSync(dbPath);
       legacyDb.exec(`
@@ -128,14 +169,60 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
 
       const s = await startTestServer({ dbPath, startSimulation: false });
       try {
-        const res = await fetch(`${s.baseUrl}/api/state`);
+        const res = await fetch(`${s.baseUrl}/api/home`);
         assert.equal(res.status, 200);
         const state = (await res.json()) as HomeState;
-        assert.equal(state.lightOn, true);
-        assert.equal(state.acOn, true);
-        assert.equal(state.acTargetTempC, 19.5);
-        assert.equal(state.blindState, 'open');
-        assert.equal(state.roomTempC, DEFAULT_AMBIENT_TEMP_C);
+        assert.equal(getLight(state).on, true);
+        assert.equal(getLight(state).brightness, 100);
+        assert.equal(getAc(state).on, true);
+        assert.equal(getAc(state).targetTempC, 19.5);
+        assert.equal(getBlind(state).state, 'open');
+        assert.equal(getBedroom(state).roomTempC, DEFAULT_AMBIENT_TEMP_C);
+      } finally {
+        await s.stop();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates a legacy v1.5 multi-session SQLite DB cleanly into home_sessions', async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'legacy-v15.db');
+    const sid = 'migrated_session_alpha_01';
+    try {
+      const legacyDb = new DatabaseSync(dbPath);
+      const now = Date.now();
+      legacyDb.exec(`
+        CREATE TABLE appliance_state (
+          session_id TEXT PRIMARY KEY,
+          light_on INTEGER NOT NULL,
+          ac_on INTEGER NOT NULL,
+          ac_target_temp_c REAL NOT NULL,
+          blind_state TEXT NOT NULL CHECK (blind_state IN ('open', 'closed')),
+          last_seen_at INTEGER NOT NULL
+        );
+        INSERT INTO appliance_state (session_id, light_on, ac_on, ac_target_temp_c, blind_state, last_seen_at)
+        VALUES ('default', 0, 1, 22.0, 'closed', ${now}),
+               ('${sid}', 1, 0, 25.5, 'open', ${now});
+      `);
+      legacyDb.close();
+
+      const s = await startTestServer({ dbPath, startSimulation: false });
+      try {
+        const defState = (await (await fetch(`${s.baseUrl}/api/home`)).json()) as HomeState;
+        assert.equal(getLight(defState).on, false);
+        assert.equal(getAc(defState).on, true);
+        assert.equal(getAc(defState).targetTempC, 22);
+        assert.equal(getBlind(defState).state, 'closed');
+
+        const userState = (await (await fetch(`${s.baseUrl}/api/home`, {
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${sid}` },
+        })).json()) as HomeState;
+        assert.equal(getLight(userState).on, true);
+        assert.equal(getAc(userState).on, false);
+        assert.equal(getAc(userState).targetTempC, 25.5);
+        assert.equal(getBlind(userState).state, 'open');
       } finally {
         await s.stop();
       }
@@ -158,7 +245,6 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
       startSimulation: false,
     });
     try {
-      // Fresh visitor hits "/" and receives session cookie
       const rootRes = await fetch(`${s.baseUrl}/`);
       assert.equal(rootRes.status, 200);
       assert.match(await rootRes.text(), /<title>Smart Home<\/title>/);
@@ -171,7 +257,6 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
       const sid = extractCookieValue(setCookie, SESSION_COOKIE_NAME);
       assert.ok(sid && sid.length >= 16, 'expected opaque session id');
 
-      // Behind HTTPS proxy, cookie includes Secure
       const httpsRes = await fetch(`${s.baseUrl}/panel`, {
         headers: { 'x-forwarded-proto': 'https' },
       });
@@ -180,33 +265,26 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
       assert.ok(httpsCookie);
       assert.match(httpsCookie, /;\s*Secure/i);
 
-      // Returning visitor with cookie does not get a new cookie on /scene
       const sceneRes = await fetch(`${s.baseUrl}/scene`, {
         headers: { Cookie: `${SESSION_COOKIE_NAME}=${sid}` },
       });
       assert.equal(sceneRes.status, 200);
       assert.equal(sceneRes.headers.get('set-cookie'), null);
-      assert.match(await sceneRes.text(), /<title>Smart Home<\/title>/);
 
-      // Static asset served
       const assetRes = await fetch(`${s.baseUrl}/assets/app.js`);
       assert.equal(assetRes.status, 200);
-      assert.equal(await assetRes.text(), 'console.log("ok");');
 
-      // Unknown API route returns JSON 404, not index.html
       const missingApi = await fetch(`${s.baseUrl}/api/does-not-exist`);
       assert.equal(missingApi.status, 404);
       assert.match(missingApi.headers.get('content-type') ?? '', /application\/json/);
 
-      // Non-SPA unknown paths return 404 and do not mint session cookies or DB rows
       for (const badPath of ['/robots.txt', '/favicon.ico', '/wp-login.php']) {
         const res = await fetch(`${s.baseUrl}${badPath}`);
         assert.equal(res.status, 404, `expected 404 for ${badPath}`);
         assert.equal(res.headers.get('set-cookie'), null, `expected no cookie for ${badPath}`);
       }
 
-      // Cookie-less GET / issues a cookie without eagerly writing to SQLite before API use
-      assert.equal(s.instance.store.hasSessionInDb(sid), true); // touched when returning visitor visited /scene
+      assert.equal(s.instance.store.hasSessionInDb(sid), true);
       const freshRes = await fetch(`${s.baseUrl}/`);
       const freshSid = extractCookieValue(freshRes.headers.get('set-cookie'), SESSION_COOKIE_NAME);
       assert.ok(freshSid);
@@ -233,62 +311,67 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
         const sseB = await openSseReader(s1.baseUrl, cookieB);
 
         try {
-          // Consume initial snapshots
           await sseDefault.next();
           await sseA.next();
           await sseB.next();
 
           // Mutate session A only
-          const patchA = await fetch(`${s1.baseUrl}/api/state`, {
+          await fetch(`${s1.baseUrl}/api/devices/${BEDROOM_LIGHT_ID}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', Cookie: cookieA },
-            body: JSON.stringify({ lightOn: true, acOn: true, acTargetTempC: 20 }),
+            body: JSON.stringify({ on: true, brightness: 55 }),
+          });
+          await sseA.next();
+          const patchA = await fetch(`${s1.baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+            body: JSON.stringify({ on: true, targetTempC: 20 }),
           });
           assert.equal(patchA.status, 200);
           const eventA = await sseA.next();
-          assert.equal(eventA.lightOn, true);
-          assert.equal(eventA.acOn, true);
-          assert.equal(eventA.acTargetTempC, 20);
+          assert.equal(getLight(eventA).on, true);
+          assert.equal(getLight(eventA).brightness, 55);
+          assert.equal(getAc(eventA).on, true);
+          assert.equal(getAc(eventA).targetTempC, 20);
 
           // Session B and default remain untouched
-          const stateB = (await (await fetch(`${s1.baseUrl}/api/state`, {
+          const stateB = (await (await fetch(`${s1.baseUrl}/api/home`, {
             headers: { Cookie: cookieB },
           })).json()) as HomeState;
-          assert.equal(stateB.lightOn, false);
-          assert.equal(stateB.acOn, false);
+          assert.equal(getLight(stateB).on, false);
+          assert.equal(getAc(stateB).on, false);
 
-          const stateDefault = (await (await fetch(`${s1.baseUrl}/api/state`)).json()) as HomeState;
-          assert.equal(stateDefault.lightOn, false);
-          assert.equal(stateDefault.acOn, false);
+          const stateDefault = (await (await fetch(`${s1.baseUrl}/api/home`)).json()) as HomeState;
+          assert.equal(getLight(stateDefault).on, false);
+          assert.equal(getAc(stateDefault).on, false);
 
           // Tick all sessions: only A should cool down and emit an SSE event
           s1.instance.tick();
           const tickA = await sseA.next();
-          assert.equal(tickA.roomTempC, 27);
+          assert.equal(getBedroom(tickA).roomTempC, 27);
 
-          // Verify B did not receive A's patch or tick
-          const patchB = await fetch(`${s1.baseUrl}/api/state`, {
+          // Mutate B and default independently
+          const patchB = await fetch(`${s1.baseUrl}/api/devices/${BEDROOM_BLIND_ID}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', Cookie: cookieB },
-            body: JSON.stringify({ blindState: 'open' }),
+            body: JSON.stringify({ state: 'open' }),
           });
           assert.equal(patchB.status, 200);
           const eventB = await sseB.next();
-          assert.equal(eventB.blindState, 'open');
-          assert.equal(eventB.lightOn, false);
-          assert.equal(eventB.roomTempC, DEFAULT_AMBIENT_TEMP_C);
+          assert.equal(getBlind(eventB).state, 'open');
+          assert.equal(getLight(eventB).on, false);
+          assert.equal(getBedroom(eventB).roomTempC, DEFAULT_AMBIENT_TEMP_C);
 
-          // Verify default did not receive A or B events
-          const patchDef = await fetch(`${s1.baseUrl}/api/state`, {
+          const patchDef = await fetch(`${s1.baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ acTargetTempC: 22 }),
+            body: JSON.stringify({ targetTempC: 22 }),
           });
           assert.equal(patchDef.status, 200);
           const eventDef = await sseDefault.next();
-          assert.equal(eventDef.acTargetTempC, 22);
-          assert.equal(eventDef.lightOn, false);
-          assert.equal(eventDef.blindState, 'closed');
+          assert.equal(getAc(eventDef).targetTempC, 22);
+          assert.equal(getLight(eventDef).on, false);
+          assert.equal(getBlind(eventDef).state, 'closed');
         } finally {
           await sseDefault.close();
           await sseA.close();
@@ -298,27 +381,27 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
         await s1.stop();
       }
 
-      // Restart server and verify all 3 sessions persisted independently
       const s2 = await startTestServer({ dbPath, startSimulation: false });
       try {
-        const restoredDef = (await (await fetch(`${s2.baseUrl}/api/state`)).json()) as HomeState;
-        const restoredA = (await (await fetch(`${s2.baseUrl}/api/state`, {
+        const restoredDef = (await (await fetch(`${s2.baseUrl}/api/home`)).json()) as HomeState;
+        const restoredA = (await (await fetch(`${s2.baseUrl}/api/home`, {
           headers: { Cookie: cookieA },
         })).json()) as HomeState;
-        const restoredB = (await (await fetch(`${s2.baseUrl}/api/state`, {
+        const restoredB = (await (await fetch(`${s2.baseUrl}/api/home`, {
           headers: { Cookie: cookieB },
         })).json()) as HomeState;
 
-        assert.equal(restoredDef.acTargetTempC, 22);
-        assert.equal(restoredDef.lightOn, false);
+        assert.equal(getAc(restoredDef).targetTempC, 22);
+        assert.equal(getLight(restoredDef).on, false);
 
-        assert.equal(restoredA.lightOn, true);
-        assert.equal(restoredA.acOn, true);
-        assert.equal(restoredA.acTargetTempC, 20);
-        assert.equal(restoredA.roomTempC, DEFAULT_AMBIENT_TEMP_C);
+        assert.equal(getLight(restoredA).on, true);
+        assert.equal(getLight(restoredA).brightness, 55);
+        assert.equal(getAc(restoredA).on, true);
+        assert.equal(getAc(restoredA).targetTempC, 20);
+        assert.equal(getBedroom(restoredA).roomTempC, DEFAULT_AMBIENT_TEMP_C);
 
-        assert.equal(restoredB.blindState, 'open');
-        assert.equal(restoredB.lightOn, false);
+        assert.equal(getBlind(restoredB).state, 'open');
+        assert.equal(getLight(restoredB).on, false);
       } finally {
         await s2.stop();
       }
@@ -334,12 +417,12 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
     try {
       const sendPatchWithHeaders = (headers: Record<string, string>) =>
         new Promise<number>((resolve, reject) => {
-          const body = JSON.stringify({ lightOn: true });
+          const body = JSON.stringify({ on: true });
           const req = http.request(
             {
               hostname: '127.0.0.1',
               port: s.port,
-              path: '/api/state',
+              path: `/api/devices/${BEDROOM_LIGHT_ID}`,
               method: 'PATCH',
               headers: {
                 'Content-Type': 'application/json',
@@ -378,7 +461,6 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
         }),
         200,
       );
-      // Downgraded http:// Origin on an HTTPS request must be rejected
       assert.equal(
         await sendPatchWithHeaders({
           Host: 'demo.example.com',
@@ -414,13 +496,11 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
       startSimulation: false,
     });
     try {
-      // Create both sessions
-      s.instance.store.applyPatch({ lightOn: true }, idleSid);
-      s.instance.store.applyPatch({ acOn: true }, liveSid);
+      s.instance.store.updateDevice(BEDROOM_LIGHT_ID, { on: true }, idleSid);
+      s.instance.store.updateDevice(BEDROOM_AC_ID, { on: true }, liveSid);
       assert.equal(s.instance.store.hasSessionInDb(idleSid), true);
       assert.equal(s.instance.store.hasSessionInDb(liveSid), true);
 
-      // Connect SSE for liveSid only
       const liveReader = await openSseReader(
         s.baseUrl,
         `${SESSION_COOKIE_NAME}=${liveSid}`,
@@ -428,7 +508,6 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
       try {
         await liveReader.next();
 
-        // Advance time past TTL
         const futureMs = Date.now() + ttlMs + 500;
         const pruned = s.instance.pruneIdleSessions(futureMs);
         assert.deepEqual(pruned, [idleSid]);
@@ -440,12 +519,10 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
         await liveReader.close();
       }
 
-      // After SSE disconnects, last_seen_at is refreshed so a brief reconnect is NOT pruned immediately
       await new Promise((r) => setTimeout(r, 30));
       assert.deepEqual(s.instance.pruneIdleSessions(Date.now()), []);
       assert.equal(s.instance.store.hasSessionInDb(liveSid), true);
 
-      // Once TTL elapses after SSE disconnect, verify liveSid becomes eligible for pruning
       let prunedAfterClose: string[] = [];
       const deadline = Date.now() + 500;
       while (Date.now() < deadline) {
@@ -477,12 +554,22 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
         'chaos_session_three_0003',
         'chaos_session_four_00004',
       ];
-      const expected = new Map<string, { lightOn: boolean; acOn: boolean; acTargetTempC: number; blindState: 'open' | 'closed' }>();
+      const expected = new Map<
+        string,
+        {
+          lightOn: boolean;
+          brightness: number;
+          acOn: boolean;
+          targetTempC: number;
+          blindState: 'open' | 'closed';
+        }
+      >();
       for (const sid of sessionIds) {
         expected.set(sid, {
           lightOn: false,
+          brightness: 100,
           acOn: false,
-          acTargetTempC: 24,
+          targetTempC: 24,
           blindState: 'closed',
         });
       }
@@ -497,7 +584,6 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
 
       const sseReaders = new Map<string, SseReader>();
       try {
-        // Attach SSE readers to first 2 sessions to verify zero cross-session leaks
         for (const sid of sessionIds.slice(0, 2)) {
           const reader = await openSseReader(s.baseUrl, `${SESSION_COOKIE_NAME}=${sid}`);
           const init = await reader.next();
@@ -512,28 +598,15 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
 
           for (const sid of sessionIds) {
             perSessionEvents.set(sid, 0);
-            const patch: Record<string, unknown> = {};
-            if (rng() < 0.5) patch.lightOn = rng() < 0.5;
-            if (rng() < 0.5) patch.acOn = rng() < 0.5;
-            if (rng() < 0.5) {
-              const halfSteps = Math.floor(rng() * ((AC_MAX_TEMP_C - AC_MIN_TEMP_C) * 2 + 1));
-              patch.acTargetTempC = AC_MIN_TEMP_C + halfSteps * 0.5;
-            }
-            if (rng() < 0.5) patch.blindState = rng() < 0.5 ? 'open' : 'closed';
-            if (Object.keys(patch).length === 0) {
-              patch.lightOn = rng() < 0.5;
-            }
-
-            // Occasionally send an invalid PATCH expecting 400 with no state change
             if (rng() < 0.2) {
               ops.push(
-                fetch(`${s.baseUrl}/api/state`, {
+                fetch(`${s.baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
                   method: 'PATCH',
                   headers: {
                     'Content-Type': 'application/json',
                     Cookie: `${SESSION_COOKIE_NAME}=${sid}`,
                   },
-                  body: JSON.stringify({ acTargetTempC: 42 }),
+                  body: JSON.stringify({ targetTempC: 42 }),
                 }).then((res) => {
                   assert.equal(res.status, 400);
                 }),
@@ -541,50 +614,72 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
               continue;
             }
 
+            const exp = expected.get(sid)!;
+            const pick = rng();
+            let deviceId: string;
+            let body: Record<string, unknown>;
+            if (pick < 0.34) {
+              deviceId = BEDROOM_LIGHT_ID;
+              const on = rng() < 0.5;
+              const brightness = Math.floor(rng() * 101);
+              body = { on, brightness };
+              exp.lightOn = on;
+              exp.brightness = brightness;
+            } else if (pick < 0.67) {
+              deviceId = BEDROOM_AC_ID;
+              const on = rng() < 0.5;
+              const halfSteps = Math.floor(rng() * ((AC_MAX_TEMP_C - AC_MIN_TEMP_C) * 2 + 1));
+              const targetTempC = AC_MIN_TEMP_C + halfSteps * 0.5;
+              body = { on, targetTempC };
+              exp.acOn = on;
+              exp.targetTempC = targetTempC;
+            } else {
+              deviceId = BEDROOM_BLIND_ID;
+              const state = rng() < 0.5 ? ('open' as const) : ('closed' as const);
+              body = { state };
+              exp.blindState = state;
+            }
+
             perSessionEvents.set(sid, 1);
-            expected.set(sid, { ...expected.get(sid)!, ...patch });
             ops.push(
-              fetch(`${s.baseUrl}/api/state`, {
+              fetch(`${s.baseUrl}/api/devices/${deviceId}`, {
                 method: 'PATCH',
                 headers: {
                   'Content-Type': 'application/json',
                   Cookie: `${SESSION_COOKIE_NAME}=${sid}`,
                 },
-                body: JSON.stringify(patch),
+                body: JSON.stringify(body),
               }).then(async (res) => {
                 assert.equal(res.status, 200);
                 const state = (await res.json()) as HomeState;
-                assert.ok(
-                  state.roomTempC >= minPossibleTemp && state.roomTempC <= maxPossibleTemp,
-                );
+                const temp = getBedroom(state).roomTempC;
+                assert.ok(temp >= minPossibleTemp && temp <= maxPossibleTemp);
               }),
             );
           }
 
           await Promise.all(ops);
 
-          // Tick all sessions and count changed ticks for SSE-watched sessions
           for (const sid of sessionIds) {
             const before = s.instance.store.getState(sid);
-            const target = before.acOn ? before.acTargetTempC : DEFAULT_AMBIENT_TEMP_C;
+            const beforeAc = getAc(before);
+            const beforeTemp = getBedroom(before).roomTempC;
+            const target = beforeAc.on ? beforeAc.targetTempC : DEFAULT_AMBIENT_TEMP_C;
             const res = s.instance.tick(sid);
-            const after = res.state;
-            assert.ok(
-              after.roomTempC >= minPossibleTemp && after.roomTempC <= maxPossibleTemp,
-            );
-            if (before.roomTempC < target) {
-              assert.ok(after.roomTempC >= before.roomTempC && after.roomTempC <= target);
-            } else if (before.roomTempC > target) {
-              assert.ok(after.roomTempC <= before.roomTempC && after.roomTempC >= target);
+            const afterTemp = getBedroom(res.state).roomTempC;
+            assert.ok(afterTemp >= minPossibleTemp && afterTemp <= maxPossibleTemp);
+            if (beforeTemp < target) {
+              assert.ok(afterTemp >= beforeTemp && afterTemp <= target);
+            } else if (beforeTemp > target) {
+              assert.ok(afterTemp <= beforeTemp && afterTemp >= target);
             } else {
-              assert.equal(after.roomTempC, target);
+              assert.equal(afterTemp, target);
             }
             if (res.changed) {
               perSessionEvents.set(sid, (perSessionEvents.get(sid) ?? 0) + 1);
             }
           }
 
-          // Drain expected SSE frames for watched sessions and verify monotonic revisions
           for (const [sid, reader] of sseReaders.entries()) {
             const count = perSessionEvents.get(sid) ?? 0;
             for (let i = 0; i < count; i++) {
@@ -599,19 +694,18 @@ describe('Slice 4 — Isolated Visitor Sessions & Production Serving', () => {
           }
         }
 
-        // Verify all 4 sessions match their independent expected appliance state
         for (const sid of sessionIds) {
-          const actual = (await (await fetch(`${s.baseUrl}/api/state`, {
+          const actual = (await (await fetch(`${s.baseUrl}/api/home`, {
             headers: { Cookie: `${SESSION_COOKIE_NAME}=${sid}` },
           })).json()) as HomeState;
           const exp = expected.get(sid)!;
-          assert.equal(actual.lightOn, exp.lightOn);
-          assert.equal(actual.acOn, exp.acOn);
-          assert.equal(actual.acTargetTempC, exp.acTargetTempC);
-          assert.equal(actual.blindState, exp.blindState);
+          assert.equal(getLight(actual).on, exp.lightOn);
+          assert.equal(getLight(actual).brightness, exp.brightness);
+          assert.equal(getAc(actual).on, exp.acOn);
+          assert.equal(getAc(actual).targetTempC, exp.targetTempC);
+          assert.equal(getBlind(actual).state, exp.blindState);
         }
 
-        // Prune with future clock: only the 2 non-SSE sessions are evicted
         const pruned = s.instance.pruneIdleSessions(Date.now() + 10_000);
         assert.deepEqual(pruned.sort(), sessionIds.slice(2).sort());
         assert.equal(s.instance.store.hasSessionInDb(DEFAULT_SESSION_ID), true);

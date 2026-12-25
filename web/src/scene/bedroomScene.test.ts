@@ -11,8 +11,9 @@ function makeState(
   lightOn: boolean,
   acOn: boolean,
   blindState: BedroomSceneState['blindState'],
+  lightBrightness: number = 100,
 ): BedroomSceneState {
-  return { lightOn, acOn, blindState };
+  return { lightOn, lightBrightness, acOn, blindState };
 }
 
 function assertVisualStateMatches(
@@ -28,20 +29,20 @@ function assertVisualStateMatches(
     visuals.blindCoverageFraction >= 0 && visuals.blindCoverageFraction <= 1,
   );
 
-  if (state.lightOn) {
+  if (state.lightOn && state.lightBrightness > 0) {
     assert.ok(
       visuals.ceilingLightIntensity > 0,
-      'ceiling light should be illuminated when lightOn is true',
+      'ceiling light should be illuminated when lightOn is true and brightness > 0',
     );
     assert.ok(
-      visuals.bulbEmissiveIntensity > 0.5,
-      'bulb should glow when lightOn is true',
+      visuals.bulbEmissiveIntensity > 0.04,
+      'bulb should glow when lightOn is true and brightness > 0',
     );
   } else {
     assert.equal(
       visuals.ceilingLightIntensity,
       0,
-      'ceiling light should be off when lightOn is false',
+      'ceiling light should be off when lightOn is false or brightness is 0',
     );
   }
 
@@ -87,20 +88,36 @@ function createRng(seed: number) {
   };
 }
 
-describe('Slice 3 — 3D bedroom diorama visual state', () => {
-  it('illuminates and dims the bedroom when the room light toggles', () => {
+describe('V2 Slice 7 — 3D bedroom diorama visual state & dimmer intensity', () => {
+  it('illuminates and scales bedroom light intensity smoothly with dimmer brightness', () => {
     const diorama = buildBedroomDiorama();
     try {
-      diorama.applyState(makeState(false, false, 'closed'));
+      diorama.applyState(makeState(false, false, 'closed', 100));
       const lightOff = diorama.readVisuals();
-      diorama.applyState(makeState(true, false, 'closed'));
-      const lightOn = diorama.readVisuals();
 
-      assert.ok(lightOn.ceilingLightIntensity > lightOff.ceilingLightIntensity + 20);
-      assert.ok(lightOn.ambientIntensity > lightOff.ambientIntensity + 0.2);
-      assert.ok(lightOn.bulbEmissiveIntensity > lightOff.bulbEmissiveIntensity * 10);
-      assertVisualStateMatches(makeState(false, false, 'closed'), lightOff);
-      assertVisualStateMatches(makeState(true, false, 'closed'), lightOn);
+      diorama.applyState(makeState(true, false, 'closed', 0));
+      const dimZero = diorama.readVisuals();
+
+      diorama.applyState(makeState(true, false, 'closed', 50));
+      const dimHalf = diorama.readVisuals();
+
+      diorama.applyState(makeState(true, false, 'closed', 100));
+      const dimFull = diorama.readVisuals();
+
+      assert.equal(lightOff.ceilingLightIntensity, 0);
+      assert.equal(dimZero.ceilingLightIntensity, 0);
+      assert.ok(dimHalf.ceilingLightIntensity > dimZero.ceilingLightIntensity);
+      assert.ok(dimFull.ceilingLightIntensity > dimHalf.ceilingLightIntensity);
+      assert.ok(dimHalf.ambientIntensity > lightOff.ambientIntensity);
+      assert.ok(dimFull.ambientIntensity > dimHalf.ambientIntensity);
+      assert.ok(dimHalf.bulbEmissiveIntensity > lightOff.bulbEmissiveIntensity);
+      assert.ok(dimFull.bulbEmissiveIntensity > dimHalf.bulbEmissiveIntensity);
+      assert.ok(dimFull.ceilingLightIntensity > lightOff.ceilingLightIntensity + 20);
+
+      assertVisualStateMatches(makeState(false, false, 'closed', 100), lightOff);
+      assertVisualStateMatches(makeState(true, false, 'closed', 0), dimZero);
+      assertVisualStateMatches(makeState(true, false, 'closed', 50), dimHalf);
+      assertVisualStateMatches(makeState(true, false, 'closed', 100), dimFull);
     } finally {
       diorama.dispose();
     }
@@ -151,6 +168,7 @@ describe('Slice 3 — 3D bedroom diorama visual state', () => {
       for (let step = 0; step < 250; step++) {
         const nextState: BedroomSceneState = Object.freeze({
           lightOn: rng() < 0.5,
+          lightBrightness: Math.floor(rng() * 101),
           acOn: rng() < 0.5,
           blindState: rng() < 0.5 ? 'open' : 'closed',
         });
@@ -159,11 +177,9 @@ describe('Slice 3 — 3D bedroom diorama visual state', () => {
         const visuals = diorama.readVisuals();
         assertVisualStateMatches(nextState, visuals);
 
-        // Applying the same state twice must not drift visuals.
         diorama.applyState(nextState);
         assert.deepEqual(diorama.readVisuals(), visuals);
 
-        // The diorama must behave as a memoryless projection of current state.
         if (step % 25 === 0) {
           freshReference.applyState(nextState);
           assert.deepEqual(freshReference.readVisuals(), visuals);
@@ -194,19 +210,15 @@ describe('Slice 3 — 3D bedroom diorama visual state', () => {
       const acPt = projectObjectCenter('air-conditioner');
       assert.equal(diorama.pickDevice(acPt.x, acPt.y), 'ac');
 
-      // Closed blind is clickable (left side of window avoids the hanging pendant in the foreground)
       diorama.applyState(makeState(false, false, 'closed'));
       const blindPt = new THREE.Vector3(-2.35, 1.85, -2.6).project(diorama.camera);
       assert.equal(diorama.pickDevice(blindPt.x, blindPt.y), 'blind');
 
-      // Open blind leaves window clickable so users can close it
       diorama.applyState(makeState(false, false, 'open'));
       assert.equal(diorama.pickDevice(blindPt.x, blindPt.y), 'blind');
 
-      // Empty corner outside the room returns null
       assert.equal(diorama.pickDevice(-0.98, 0.98), null);
 
-      // Hover tracking round-trips cleanly
       assert.equal(diorama.getHoveredDevice(), null);
       diorama.setHoveredDevice('ac');
       assert.equal(diorama.getHoveredDevice(), 'ac');
@@ -220,16 +232,16 @@ describe('Slice 3 — 3D bedroom diorama visual state', () => {
   it('smoothly animates toward target state without overshoot and settles', () => {
     const diorama = buildBedroomDiorama();
     try {
-      diorama.applyState(makeState(false, false, 'closed'));
+      diorama.applyState(makeState(false, false, 'closed', 100));
       const start = diorama.readVisuals();
-      const target = makeState(true, true, 'open');
+      const target = makeState(true, true, 'open', 80);
       diorama.setTargetState(target);
 
       let keepGoing = diorama.stepAnimation(0.05);
       const mid = diorama.readVisuals();
       assert.equal(keepGoing, true);
       assert.ok(mid.ceilingLightIntensity > start.ceilingLightIntensity);
-      assert.ok(mid.ceilingLightIntensity < 42);
+      assert.ok(mid.ceilingLightIntensity < 42 * 0.8);
       assert.ok(mid.acLedEmissiveIntensity > start.acLedEmissiveIntensity);
       assert.ok(mid.blindCoverageFraction < start.blindCoverageFraction);
 

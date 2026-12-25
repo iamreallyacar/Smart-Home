@@ -8,12 +8,18 @@ import type { AddressInfo } from 'node:net';
 import {
   AC_MAX_TEMP_C,
   AC_MIN_TEMP_C,
+  BEDROOM_AC_ID,
+  BEDROOM_BLIND_ID,
+  BEDROOM_LIGHT_ID,
+  BEDROOM_ROOM_ID,
   DEFAULT_AMBIENT_TEMP_C,
+  type AcDevice,
+  type BlindDevice,
+  type DimmableLightDevice,
   type HomeState,
 } from '@smart-home/shared';
 import { createApp } from './app.js';
 
-// Deterministic Mulberry32 PRNG
 function createRng(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -24,7 +30,38 @@ function createRng(seed: number) {
   };
 }
 
-describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates', () => {
+function getBedroom(state: HomeState) {
+  const room = state.rooms.find((r) => r.id === BEDROOM_ROOM_ID);
+  assert.ok(room);
+  return room;
+}
+
+function getLight(state: HomeState): DimmableLightDevice {
+  const dev = state.devices.find(
+    (d): d is DimmableLightDevice =>
+      d.id === BEDROOM_LIGHT_ID && d.type === 'light_dimmable',
+  );
+  assert.ok(dev);
+  return dev;
+}
+
+function getAc(state: HomeState): AcDevice {
+  const dev = state.devices.find(
+    (d): d is AcDevice => d.id === BEDROOM_AC_ID && d.type === 'ac',
+  );
+  assert.ok(dev);
+  return dev;
+}
+
+function getBlind(state: HomeState): BlindDevice {
+  const dev = state.devices.find(
+    (d): d is BlindDevice => d.id === BEDROOM_BLIND_ID && d.type === 'blind',
+  );
+  assert.ok(dev);
+  return dev;
+}
+
+describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates (V2)', () => {
   it('preserves temperature bounds, no-overshoot, and SQLite persistence invariants under concurrent chaos', async () => {
     const seeds = [20261224, 1337, 424242];
     for (const seed of seeds) {
@@ -55,50 +92,61 @@ describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates', (
           for (let i = 0; i < batchSize; i++) {
             const isInvalid = rng() < 0.25;
             if (isInvalid) {
-              const badBody =
+              const target =
                 rng() < 0.5
-                  ? { acTargetTempC: 99 }
-                  : { blindState: 'broken', roomTempC: 10 };
+                  ? { id: BEDROOM_AC_ID, body: { targetTempC: 99 } }
+                  : { id: BEDROOM_LIGHT_ID, body: { brightness: 150 } };
               requests.push(
-                fetch(`${baseUrl}/api/state`, {
+                fetch(`${baseUrl}/api/devices/${target.id}`, {
                   method: 'PATCH',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(badBody),
+                  body: JSON.stringify(target.body),
                 }).then((res) => {
                   assert.equal(res.status, 400);
                 }),
               );
             } else {
-              const patch: Record<string, unknown> = {};
-              if (rng() < 0.5) patch.lightOn = rng() < 0.5;
-              if (rng() < 0.5) patch.acOn = rng() < 0.5;
-              if (rng() < 0.5) {
-                const halfSteps = Math.floor(rng() * ((AC_MAX_TEMP_C - AC_MIN_TEMP_C) * 2 + 1));
-                patch.acTargetTempC = AC_MIN_TEMP_C + halfSteps * 0.5;
-              }
-              if (rng() < 0.5) patch.blindState = rng() < 0.5 ? 'open' : 'closed';
-              if (Object.keys(patch).length === 0) {
-                patch.lightOn = rng() < 0.5;
+              const roll = rng();
+              let deviceId: string;
+              let body: Record<string, unknown>;
+              if (roll < 0.34) {
+                deviceId = BEDROOM_LIGHT_ID;
+                body = {
+                  on: rng() < 0.5,
+                  brightness: Math.floor(rng() * 101),
+                };
+              } else if (roll < 0.67) {
+                deviceId = BEDROOM_AC_ID;
+                const halfSteps = Math.floor(
+                  rng() * ((AC_MAX_TEMP_C - AC_MIN_TEMP_C) * 2 + 1),
+                );
+                body = {
+                  on: rng() < 0.5,
+                  targetTempC: AC_MIN_TEMP_C + halfSteps * 0.5,
+                };
+              } else {
+                deviceId = BEDROOM_BLIND_ID;
+                body = { state: rng() < 0.5 ? 'open' : 'closed' };
               }
 
               requests.push(
-                fetch(`${baseUrl}/api/state`, {
+                fetch(`${baseUrl}/api/devices/${deviceId}`, {
                   method: 'PATCH',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(patch),
+                  body: JSON.stringify(body),
                 }).then(async (res) => {
                   assert.equal(res.status, 200);
-                  const body = (await res.json()) as HomeState;
-                  assert.ok(Number.isFinite(body.roomTempC));
+                  const state = (await res.json()) as HomeState;
+                  const roomTempC = getBedroom(state).roomTempC;
+                  assert.ok(Number.isFinite(roomTempC));
                   assert.ok(
-                    body.roomTempC >= minPossibleTemp && body.roomTempC <= maxPossibleTemp,
+                    roomTempC >= minPossibleTemp && roomTempC <= maxPossibleTemp,
                   );
                 }),
               );
             }
           }
 
-          // Schedule ticks on timer turns so they truly interleave with in-flight HTTP PATCHes
           const ticksThisRound = 1 + Math.floor(rng() * 3);
           const tickTasks: Promise<void>[] = [];
           for (let t = 0; t < ticksThisRound; t++) {
@@ -106,19 +154,24 @@ describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates', (
               new Promise<void>((resolve) => {
                 setTimeout(() => {
                   const before = instance.store.getState();
-                  const target = before.acOn ? before.acTargetTempC : DEFAULT_AMBIENT_TEMP_C;
+                  const beforeAc = getAc(before);
+                  const beforeTemp = getBedroom(before).roomTempC;
+                  const target = beforeAc.on
+                    ? beforeAc.targetTempC
+                    : DEFAULT_AMBIENT_TEMP_C;
                   const { state: after } = instance.tick();
+                  const afterTemp = getBedroom(after).roomTempC;
 
-                  assert.ok(Number.isFinite(after.roomTempC));
+                  assert.ok(Number.isFinite(afterTemp));
                   assert.ok(
-                    after.roomTempC >= minPossibleTemp && after.roomTempC <= maxPossibleTemp,
+                    afterTemp >= minPossibleTemp && afterTemp <= maxPossibleTemp,
                   );
-                  if (before.roomTempC < target) {
-                    assert.ok(after.roomTempC >= before.roomTempC && after.roomTempC <= target);
-                  } else if (before.roomTempC > target) {
-                    assert.ok(after.roomTempC <= before.roomTempC && after.roomTempC >= target);
+                  if (beforeTemp < target) {
+                    assert.ok(afterTemp >= beforeTemp && afterTemp <= target);
+                  } else if (beforeTemp > target) {
+                    assert.ok(afterTemp <= beforeTemp && afterTemp >= target);
                   } else {
-                    assert.equal(after.roomTempC, target);
+                    assert.equal(afterTemp, target);
                   }
                   resolve();
                 }, t);
@@ -129,7 +182,7 @@ describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates', (
           await Promise.all([...requests, ...tickTasks]);
         }
 
-        const liveRes = await fetch(`${baseUrl}/api/state`);
+        const liveRes = await fetch(`${baseUrl}/api/home`);
         assert.equal(liveRes.status, 200);
         const finalLive = (await liveRes.json()) as HomeState;
 
@@ -141,11 +194,10 @@ describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates', (
         const restarted = createApp({ dbPath, startSimulation: false });
         try {
           const restored = restarted.store.getState();
-          assert.equal(restored.lightOn, finalLive.lightOn);
-          assert.equal(restored.acOn, finalLive.acOn);
-          assert.equal(restored.acTargetTempC, finalLive.acTargetTempC);
-          assert.equal(restored.blindState, finalLive.blindState);
-          assert.equal(restored.roomTempC, DEFAULT_AMBIENT_TEMP_C);
+          assert.deepEqual(getLight(restored), getLight(finalLive));
+          assert.deepEqual(getAc(restored), getAc(finalLive));
+          assert.deepEqual(getBlind(restored), getBlind(finalLive));
+          assert.equal(getBedroom(restored).roomTempC, DEFAULT_AMBIENT_TEMP_C);
         } finally {
           restarted.close();
         }

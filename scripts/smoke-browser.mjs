@@ -13,7 +13,7 @@ async function waitForHealth(url, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`${url}/api/state`);
+      const res = await fetch(`${url}/api/home`);
       if (res.ok) return;
     } catch {
       // Server not listening yet

@@ -1,5 +1,6 @@
 import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
+import { HomeStateProvider } from './api/useHomeState';
 
 const SplitView = lazy(() =>
   import('./SplitView').then((m) => ({ default: m.SplitView })),
@@ -20,8 +21,10 @@ const RootView = path.startsWith('/scene')
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <Suspense fallback={null}>
-      <RootView />
-    </Suspense>
+    <HomeStateProvider>
+      <Suspense fallback={null}>
+        <RootView />
+      </Suspense>
+    </HomeStateProvider>
   </StrictMode>,
 );

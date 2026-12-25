@@ -8,7 +8,6 @@ import {
   DEFAULT_SESSION_TTL_MS,
   DEFAULT_TEMP_STEP_C,
   HomeStateStore,
-  validatePatchRequest,
 } from './store.js';
 
 export const SESSION_COOKIE_NAME = 'smarthome_sid';
@@ -262,28 +261,28 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     res.json({ ok: true });
   });
 
-  app.get('/api/state', (req, res) => {
+  app.get('/api/home', (req, res) => {
     const sessionId = resolveApiSessionId(req);
     res.json(store.getState(sessionId));
   });
 
-  app.patch('/api/state', (req, res) => {
+  app.patch('/api/devices/:id', (req, res) => {
     const origin = req.headers.origin;
     if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
       res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
       return;
     }
 
-    const validation = validatePatchRequest(req.body);
-    if (!validation.ok) {
-      res.status(400).json({ error: validation.error });
+    const deviceId = req.params.id;
+    const sessionId = resolveApiSessionId(req);
+    const result = store.updateDevice(deviceId, req.body, sessionId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
 
-    const sessionId = resolveApiSessionId(req);
-    const updated = store.applyPatch(validation.patch, sessionId);
-    broadcast(updated, sessionId);
-    res.json(updated);
+    broadcast(result.state, sessionId);
+    res.json(result.state);
   });
 
   app.get('/api/events', (req, res) => {

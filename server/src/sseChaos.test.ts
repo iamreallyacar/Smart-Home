@@ -8,7 +8,13 @@ import type { AddressInfo } from 'node:net';
 import {
   AC_MAX_TEMP_C,
   AC_MIN_TEMP_C,
+  BEDROOM_AC_ID,
+  BEDROOM_BLIND_ID,
+  BEDROOM_LIGHT_ID,
+  BEDROOM_ROOM_ID,
   DEFAULT_AMBIENT_TEMP_C,
+  LIGHT_MAX_BRIGHTNESS,
+  LIGHT_MIN_BRIGHTNESS,
   type HomeState,
 } from '@smart-home/shared';
 import { createApp } from './app.js';
@@ -80,30 +86,39 @@ async function openSseReader(baseUrl: string): Promise<SseReader> {
 }
 
 function assertValidHomeState(state: HomeState, context: string): void {
-  assert.equal(typeof state.lightOn, 'boolean', context);
-  assert.equal(typeof state.acOn, 'boolean', context);
-  assert.equal(typeof state.acTargetTempC, 'number', context);
-  assert.equal(typeof state.roomTempC, 'number', context);
-  assert.ok(state.blindState === 'open' || state.blindState === 'closed', context);
-  assert.ok(Number.isFinite(state.roomTempC), context);
+  const bedroom = state.rooms.find((r) => r.id === BEDROOM_ROOM_ID);
+  assert.ok(bedroom, `${context}: missing bedroom`);
+  assert.ok(Number.isFinite(bedroom.roomTempC), context);
   assert.ok(
-    state.roomTempC >= AC_MIN_TEMP_C && state.roomTempC <= AC_MAX_TEMP_C,
-    `${context}: roomTempC ${state.roomTempC} outside [${AC_MIN_TEMP_C}, ${AC_MAX_TEMP_C}]`,
+    bedroom.roomTempC >= AC_MIN_TEMP_C && bedroom.roomTempC <= AC_MAX_TEMP_C,
+    `${context}: roomTempC ${bedroom.roomTempC} outside [${AC_MIN_TEMP_C}, ${AC_MAX_TEMP_C}]`,
   );
-  assert.ok(
-    state.acTargetTempC >= AC_MIN_TEMP_C &&
-      state.acTargetTempC <= AC_MAX_TEMP_C,
-    context,
-  );
-  assert.ok(
-    Number.isInteger(Math.round(state.acTargetTempC * 2)) &&
-      state.acTargetTempC * 2 === Math.round(state.acTargetTempC * 2),
-    context,
-  );
+
+  for (const device of state.devices) {
+    if (device.type === 'light_dimmable') {
+      assert.equal(typeof device.on, 'boolean', context);
+      assert.ok(Number.isInteger(device.brightness), context);
+      assert.ok(
+        device.brightness >= LIGHT_MIN_BRIGHTNESS &&
+          device.brightness <= LIGHT_MAX_BRIGHTNESS,
+        context,
+      );
+    } else if (device.type === 'ac') {
+      assert.equal(typeof device.on, 'boolean', context);
+      assert.ok(
+        device.targetTempC >= AC_MIN_TEMP_C &&
+          device.targetTempC <= AC_MAX_TEMP_C,
+        context,
+      );
+      assert.ok(device.targetTempC * 2 === Math.round(device.targetTempC * 2), context);
+    } else if (device.type === 'blind' || device.type === 'door_sensor') {
+      assert.ok(device.state === 'open' || device.state === 'closed', context);
+    }
+  }
   assert.ok(Number.isFinite(Date.parse(state.updatedAt)), context);
 }
 
-describe('Slice 3 — deterministic-seed SSE live-sync fuzz/chaos test', () => {
+describe('V2 Slice 7 — deterministic-seed SSE live-sync fuzz/chaos test', () => {
   it('delivers an identical, gap-free ordered state stream to every subscriber under concurrent updates and ticks', async () => {
     const seed = 20261224;
     const rng = createRng(seed);
@@ -133,10 +148,10 @@ describe('Slice 3 — deterministic-seed SSE live-sync fuzz/chaos test', () => {
         readers.push(reader);
         const initial = await reader.next();
         assertValidHomeState(initial, `stream ${i} initial`);
-        assert.equal(initial.roomTempC, DEFAULT_AMBIENT_TEMP_C);
+        const bedroom = initial.rooms.find((r) => r.id === BEDROOM_ROOM_ID)!;
+        assert.equal(bedroom.roomTempC, DEFAULT_AMBIENT_TEMP_C);
         histories[i]!.push(initial);
       }
-      // All streams must start from the same initial snapshot.
       for (let i = 1; i < streamCount; i++) {
         assert.deepEqual(histories[i]![0], histories[0]![0]);
       }
@@ -150,15 +165,15 @@ describe('Slice 3 — deterministic-seed SSE live-sync fuzz/chaos test', () => {
         for (let i = 0; i < batchSize; i++) {
           const invalid = rng() < 0.25;
           if (invalid) {
-            const badBody =
+            const bad =
               rng() < 0.5
-                ? { acTargetTempC: 99 }
-                : { blindState: 'half-closed' };
+                ? { id: BEDROOM_AC_ID, body: { targetTempC: 99 } }
+                : { id: BEDROOM_BLIND_ID, body: { state: 'half-closed' } };
             requests.push(
-              fetch(`${baseUrl}/api/state`, {
+              fetch(`${baseUrl}/api/devices/${bad.id}`, {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(badBody),
+                body: JSON.stringify(bad.body),
               }).then(async (res) => {
                 assert.equal(res.status, 400);
                 await res.text();
@@ -167,29 +182,33 @@ describe('Slice 3 — deterministic-seed SSE live-sync fuzz/chaos test', () => {
             continue;
           }
 
-          const patch: Record<string, unknown> = {};
-          if (rng() < 0.6) patch.lightOn = rng() < 0.5;
-          if (rng() < 0.6) patch.acOn = rng() < 0.5;
-          if (rng() < 0.6) {
+          const roll = rng();
+          let deviceId: string;
+          let body: Record<string, unknown>;
+          if (roll < 0.34) {
+            deviceId = BEDROOM_LIGHT_ID;
+            body = { on: rng() < 0.5, brightness: Math.floor(rng() * 101) };
+          } else if (roll < 0.67) {
+            deviceId = BEDROOM_AC_ID;
             const halfSteps = Math.floor(
               rng() * ((AC_MAX_TEMP_C - AC_MIN_TEMP_C) * 2 + 1),
             );
-            patch.acTargetTempC = AC_MIN_TEMP_C + halfSteps * 0.5;
+            body = { on: rng() < 0.5, targetTempC: AC_MIN_TEMP_C + halfSteps * 0.5 };
+          } else {
+            deviceId = BEDROOM_BLIND_ID;
+            body = { state: rng() < 0.5 ? 'open' : 'closed' };
           }
-          if (rng() < 0.6) patch.blindState = rng() < 0.5 ? 'open' : 'closed';
-          if (Object.keys(patch).length === 0) {
-            patch.acOn = rng() < 0.5;
-          }
+
           validUpdates += 1;
           requests.push(
-            fetch(`${baseUrl}/api/state`, {
+            fetch(`${baseUrl}/api/devices/${deviceId}`, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(patch),
+              body: JSON.stringify(body),
             }).then(async (res) => {
               assert.equal(res.status, 200);
-              const body = (await res.json()) as HomeState;
-              assertValidHomeState(body, `round ${round} patch response`);
+              const state = (await res.json()) as HomeState;
+              assertValidHomeState(state, `round ${round} patch response`);
             }),
           );
         }
@@ -214,15 +233,13 @@ describe('Slice 3 — deterministic-seed SSE live-sync fuzz/chaos test', () => {
           perStreamRoundEvents.push(events);
         }
 
-        // Every subscriber must observe the exact same ordered events.
         for (let s = 1; s < streamCount; s++) {
           assert.deepEqual(perStreamRoundEvents[s], perStreamRoundEvents[0]);
         }
 
         await Promise.all(requests);
 
-        // The latest SSE frame on every stream must match the current REST state.
-        const liveRes = await fetch(`${baseUrl}/api/state`);
+        const liveRes = await fetch(`${baseUrl}/api/home`);
         assert.equal(liveRes.status, 200);
         const liveState = (await liveRes.json()) as HomeState;
         assertValidHomeState(liveState, `round ${round} final state`);

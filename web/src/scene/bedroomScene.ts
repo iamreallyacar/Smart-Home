@@ -1,7 +1,12 @@
 import * as THREE from 'three';
-import type { HomeState } from '@smart-home/shared';
+import type { BlindState } from '@smart-home/shared';
 
-export type BedroomSceneState = Pick<HomeState, 'lightOn' | 'acOn' | 'blindState'>;
+export interface BedroomSceneState {
+  lightOn: boolean;
+  lightBrightness: number;
+  acOn: boolean;
+  blindState: BlindState;
+}
 
 export type InteractiveDevice = 'light' | 'ac' | 'blind';
 
@@ -559,6 +564,7 @@ export function buildBedroomDiorama(): BedroomDiorama {
   let currentBlindHeight = BLIND_CLOSED_HEIGHT;
   let targetState: BedroomSceneState = {
     lightOn: false,
+    lightBrightness: 100,
     acOn: false,
     blindState: 'closed',
   };
@@ -570,6 +576,11 @@ export function buildBedroomDiorama(): BedroomDiorama {
   const acLedOnColor = new THREE.Color(AC_LED_GREEN);
   const acLedOffColor = new THREE.Color(AC_LED_OFF_COLOR);
 
+  const getLightLevel = (state: BedroomSceneState): number => {
+    if (!state.lightOn) return 0;
+    return Math.min(1, Math.max(0, state.lightBrightness / 100));
+  };
+
   const setBlindHeight = (height: number): void => {
     currentBlindHeight = height;
     blindPanel.scale.y = height;
@@ -579,15 +590,22 @@ export function buildBedroomDiorama(): BedroomDiorama {
 
   const applyState = (state: BedroomSceneState): void => {
     targetState = { ...state };
-    ceilingLight.intensity = state.lightOn ? LIGHT_ON_POINT_INTENSITY : 0;
-    ambientLight.intensity = state.lightOn
-      ? LIGHT_ON_AMBIENT_INTENSITY
-      : LIGHT_OFF_AMBIENT_INTENSITY;
-    ambientLight.color.copy(state.lightOn ? ambientOnColor : ambientOffColor);
-    bulbMaterial.emissiveIntensity = state.lightOn
-      ? BULB_ON_EMISSIVE
-      : BULB_OFF_EMISSIVE;
-    bulbMaterial.color.copy(state.lightOn ? bulbOnColor : bulbOffColor);
+    const lightLevel = getLightLevel(state);
+    ceilingLight.intensity = LIGHT_ON_POINT_INTENSITY * lightLevel;
+    ambientLight.intensity = THREE.MathUtils.lerp(
+      LIGHT_OFF_AMBIENT_INTENSITY,
+      LIGHT_ON_AMBIENT_INTENSITY,
+      lightLevel,
+    );
+    ambientLight.color
+      .copy(ambientOffColor)
+      .lerp(ambientOnColor, lightLevel);
+    bulbMaterial.emissiveIntensity = THREE.MathUtils.lerp(
+      BULB_OFF_EMISSIVE,
+      BULB_ON_EMISSIVE,
+      lightLevel,
+    );
+    bulbMaterial.color.copy(bulbOffColor).lerp(bulbOnColor, lightLevel);
 
     acLedMaterial.color.copy(state.acOn ? acLedOnColor : acLedOffColor);
     acLedMaterial.emissive.copy(state.acOn ? acLedOnColor : acLedOffColor);
@@ -608,11 +626,22 @@ export function buildBedroomDiorama(): BedroomDiorama {
     const dt = Math.max(0, dtSeconds);
     const alpha = Math.min(1, 1 - Math.exp(-dt * ANIM_SPEED));
 
-    const targetCeiling = targetState.lightOn ? LIGHT_ON_POINT_INTENSITY : 0;
-    const targetAmbient = targetState.lightOn
-      ? LIGHT_ON_AMBIENT_INTENSITY
-      : LIGHT_OFF_AMBIENT_INTENSITY;
-    const targetBulb = targetState.lightOn ? BULB_ON_EMISSIVE : BULB_OFF_EMISSIVE;
+    const lightLevel = getLightLevel(targetState);
+    const targetCeiling = LIGHT_ON_POINT_INTENSITY * lightLevel;
+    const targetAmbient = THREE.MathUtils.lerp(
+      LIGHT_OFF_AMBIENT_INTENSITY,
+      LIGHT_ON_AMBIENT_INTENSITY,
+      lightLevel,
+    );
+    const targetBulb = THREE.MathUtils.lerp(
+      BULB_OFF_EMISSIVE,
+      BULB_ON_EMISSIVE,
+      lightLevel,
+    );
+    const targetAmbientColor = ambientOffColor
+      .clone()
+      .lerp(ambientOnColor, lightLevel);
+    const targetBulbColor = bulbOffColor.clone().lerp(bulbOnColor, lightLevel);
     const targetAcLed = targetState.acOn ? AC_LED_ON_INTENSITY : AC_LED_OFF_INTENSITY;
     const targetBlind =
       targetState.blindState === 'open' ? BLIND_OPEN_HEIGHT : BLIND_CLOSED_HEIGHT;
@@ -626,9 +655,9 @@ export function buildBedroomDiorama(): BedroomDiorama {
 
     ceilingLight.intensity = nextCeiling;
     ambientLight.intensity = nextAmbient;
-    ambientLight.color.lerp(targetState.lightOn ? ambientOnColor : ambientOffColor, alpha);
+    ambientLight.color.lerp(targetAmbientColor, alpha);
     bulbMaterial.emissiveIntensity = nextBulb;
-    bulbMaterial.color.lerp(targetState.lightOn ? bulbOnColor : bulbOffColor, alpha);
+    bulbMaterial.color.lerp(targetBulbColor, alpha);
     acLedMaterial.emissiveIntensity = nextAcLed;
     acLedMaterial.color.lerp(targetState.acOn ? acLedOnColor : acLedOffColor, alpha);
     acLedMaterial.emissive.lerp(targetState.acOn ? acLedOnColor : acLedOffColor, alpha);
@@ -675,7 +704,12 @@ export function buildBedroomDiorama(): BedroomDiorama {
     materials.forEach((material) => material.dispose());
   };
 
-  applyState({ lightOn: false, acOn: false, blindState: 'closed' });
+  applyState({
+    lightOn: false,
+    lightBrightness: 100,
+    acOn: false,
+    blindState: 'closed',
+  });
 
   return {
     scene,

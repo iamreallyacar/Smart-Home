@@ -1,12 +1,22 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { HomeState } from '@smart-home/shared';
+import {
+  BEDROOM_AC_ID,
+  BEDROOM_BLIND_ID,
+  BEDROOM_LIGHT_ID,
+  BEDROOM_ROOM_ID,
+  HOME_SCHEMA_VERSION,
+  type AcDevice,
+  type BlindDevice,
+  type DimmableLightDevice,
+  type HomeState,
+} from '@smart-home/shared';
 import {
   beginOptimisticMutation,
   createOptimisticHomeState,
   fetchHomeState,
   mergeHomeState,
-  patchHomeState,
+  patchDeviceState,
   projectHomeState,
   receiveServerState,
   reconcileServerSnapshot,
@@ -15,20 +25,68 @@ import {
   subscribeHomeState,
 } from './client';
 
-function makeHomeState(overrides: Partial<HomeState> = {}): HomeState {
+function makeHomeState(overrides?: {
+  lightOn?: boolean;
+  lightBrightness?: number;
+  acOn?: boolean;
+  acTargetTempC?: number;
+  blindState?: 'open' | 'closed';
+  roomTempC?: number;
+  revision?: number;
+  updatedAt?: string;
+}): HomeState {
   return {
-    lightOn: false,
-    acOn: false,
-    acTargetTempC: 24,
-    blindState: 'closed',
-    roomTempC: 28,
-    revision: 0,
-    updatedAt: '2026-12-24T00:00:00.000Z',
-    ...overrides,
+    schemaVersion: HOME_SCHEMA_VERSION,
+    rooms: [
+      {
+        id: BEDROOM_ROOM_ID,
+        name: 'Bedroom',
+        roomTempC: overrides?.roomTempC ?? 28,
+      },
+    ],
+    devices: [
+      {
+        id: BEDROOM_LIGHT_ID,
+        roomId: BEDROOM_ROOM_ID,
+        type: 'light_dimmable',
+        label: 'Room Light',
+        on: overrides?.lightOn ?? false,
+        brightness: overrides?.lightBrightness ?? 100,
+      },
+      {
+        id: BEDROOM_AC_ID,
+        roomId: BEDROOM_ROOM_ID,
+        type: 'ac',
+        label: 'Air Conditioner',
+        on: overrides?.acOn ?? false,
+        targetTempC: overrides?.acTargetTempC ?? 24,
+      },
+      {
+        id: BEDROOM_BLIND_ID,
+        roomId: BEDROOM_ROOM_ID,
+        type: 'blind',
+        label: 'Window Blind',
+        state: overrides?.blindState ?? 'closed',
+      },
+    ],
+    revision: overrides?.revision ?? 0,
+    updatedAt: overrides?.updatedAt ?? '2026-12-24T00:00:00.000Z',
   };
 }
 
-describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
+function getLight(state: HomeState): DimmableLightDevice {
+  return state.devices.find((d) => d.id === BEDROOM_LIGHT_ID) as DimmableLightDevice;
+}
+
+function getAc(state: HomeState): AcDevice {
+  return state.devices.find((d) => d.id === BEDROOM_AC_ID) as AcDevice;
+}
+
+function getBlind(state: HomeState): BlindDevice {
+  return state.devices.find((d) => d.id === BEDROOM_BLIND_ID) as BlindDevice;
+}
+
+describe('web/src/api/client — V2 state ordering and HTTP/SSE transport', () => {
   it('ignores stale HTTP snapshots with lower revision than current state', () => {
     const newer = makeHomeState({ lightOn: true, revision: 5 });
     const stale = makeHomeState({ lightOn: false, revision: 2 });
@@ -40,22 +98,22 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
     assert.deepEqual(mergeHomeState(newer, next), next);
   });
 
-  it('fetches and patches home state and surfaces JSON error messages', async () => {
+  it('fetches /api/home and patches /api/devices/:id with JSON error messages', async () => {
     const originalFetch = globalThis.fetch;
     try {
-      const expected = makeHomeState({ lightOn: true, revision: 1 });
+      const expected = makeHomeState({ lightOn: true, lightBrightness: 65, revision: 1 });
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-        if (input === '/api/state' && (!init || !init.method)) {
+        if (input === '/api/home' && (!init || !init.method)) {
           return new Response(JSON.stringify(expected), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
         }
-        if (input === '/api/state' && init?.method === 'PATCH') {
+        if (input === `/api/devices/${BEDROOM_LIGHT_ID}` && init?.method === 'PATCH') {
           const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-          if (body.acTargetTempC === 99) {
+          if (body.brightness === 150) {
             return new Response(
-              JSON.stringify({ error: '"acTargetTempC" must be between 16 and 30.' }),
+              JSON.stringify({ error: '"brightness" must be between 0 and 100.' }),
               { status: 400, headers: { 'Content-Type': 'application/json' } },
             );
           }
@@ -70,12 +128,15 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
       const fetched = await fetchHomeState();
       assert.deepEqual(fetched, expected);
 
-      const patched = await patchHomeState({ lightOn: true });
+      const patched = await patchDeviceState(BEDROOM_LIGHT_ID, {
+        on: true,
+        brightness: 65,
+      });
       assert.deepEqual(patched, expected);
 
       await assert.rejects(
-        () => patchHomeState({ acTargetTempC: 99 }),
-        /"acTargetTempC" must be between 16 and 30\./,
+        () => patchDeviceState(BEDROOM_LIGHT_ID, { brightness: 150 }),
+        /"brightness" must be between 0 and 100\./,
       );
     } finally {
       globalThis.fetch = originalFetch;
@@ -136,23 +197,30 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
     }
   });
 
-  it('applies optimistic mutations immediately and rolls back only the failed mutation', () => {
-    const initial = makeHomeState({ lightOn: false, acOn: false, revision: 1 });
+  it('applies optimistic device mutations immediately and rolls back only the failed mutation', () => {
+    const initial = makeHomeState({ lightOn: false, lightBrightness: 100, acOn: false, revision: 1 });
     let store = createOptimisticHomeState(initial);
 
-    const m1 = beginOptimisticMutation(store, { lightOn: true });
+    const m1 = beginOptimisticMutation(store, BEDROOM_LIGHT_ID, {
+      on: true,
+      brightness: 40,
+    });
     store = m1.store;
-    const m2 = beginOptimisticMutation(store, { acOn: true });
+    const m2 = beginOptimisticMutation(store, BEDROOM_AC_ID, { on: true });
     store = m2.store;
 
-    assert.equal(projectHomeState(store)?.lightOn, true);
-    assert.equal(projectHomeState(store)?.acOn, true);
-    assert.equal(projectHomeState(store)?.revision, 1);
+    const mid = projectHomeState(store)!;
+    assert.equal(getLight(mid).on, true);
+    assert.equal(getLight(mid).brightness, 40);
+    assert.equal(getAc(mid).on, true);
+    assert.equal(mid.revision, 1);
 
-    // m1 fails -> rolls back lightOn, keeps optimistic acOn
+    // m1 fails -> rolls back light, keeps optimistic acOn
     store = rollbackOptimisticMutation(store, m1.id);
-    assert.equal(projectHomeState(store)?.lightOn, false);
-    assert.equal(projectHomeState(store)?.acOn, true);
+    const afterRollback = projectHomeState(store)!;
+    assert.equal(getLight(afterRollback).on, false);
+    assert.equal(getLight(afterRollback).brightness, 100);
+    assert.equal(getAc(afterRollback).on, true);
 
     // m2 resolves with server revision 2
     const serverAfterM2 = makeHomeState({ lightOn: false, acOn: true, revision: 2 });
@@ -172,32 +240,40 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
 
     let serverState = makeHomeState({ revision: 1 });
     let store = createOptimisticHomeState(serverState);
-    const inFlight: Array<{ id: number; patch: Record<string, unknown>; response: HomeState; fail: boolean }> = [];
+    const inFlight: Array<{ id: number; response: HomeState; fail: boolean }> = [];
     const seenConfirmedRevisions: number[] = [serverState.revision];
 
     for (let step = 0; step < 300; step++) {
       const roll = nextRand();
       if (roll < 0.4) {
-        // User issues optimistic mutation
-        const patch =
-          nextRand() < 0.33
-            ? { lightOn: nextRand() < 0.5 }
-            : nextRand() < 0.5
-              ? { acOn: nextRand() < 0.5 }
-              : { blindState: nextRand() < 0.5 ? ('open' as const) : ('closed' as const) };
-        const started = beginOptimisticMutation(store, patch);
+        const pick = nextRand();
+        let deviceId: string;
+        let patch: Record<string, unknown>;
+        if (pick < 0.33) {
+          deviceId = BEDROOM_LIGHT_ID;
+          patch = { on: nextRand() < 0.5, brightness: Math.floor(nextRand() * 101) };
+        } else if (pick < 0.66) {
+          deviceId = BEDROOM_AC_ID;
+          patch = { on: nextRand() < 0.5 };
+        } else {
+          deviceId = BEDROOM_BLIND_ID;
+          patch = { state: nextRand() < 0.5 ? 'open' : 'closed' };
+        }
+
+        const started = beginOptimisticMutation(store, deviceId, patch);
         store = started.store;
         const fail = nextRand() < 0.35;
         if (!fail) {
           serverState = {
             ...serverState,
-            ...patch,
+            devices: serverState.devices.map((d) =>
+              d.id === deviceId ? ({ ...d, ...patch } as typeof d) : d,
+            ),
             revision: serverState.revision + 1,
           };
         }
-        inFlight.push({ id: started.id, patch, response: serverState, fail });
+        inFlight.push({ id: started.id, response: serverState, fail });
       } else if (roll < 0.7 && inFlight.length > 0) {
-        // Resolve/fail an arbitrary in-flight request (out of order)
         const idx = Math.floor(nextRand() * inFlight.length);
         const [item] = inFlight.splice(idx, 1);
         assert.ok(item);
@@ -205,15 +281,16 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
           ? rollbackOptimisticMutation(store, item.id)
           : resolveOptimisticMutation(store, item.id, item.response);
       } else if (roll < 0.9) {
-        // Deliver a stale or current SSE frame
         const staleRev = Math.max(0, serverState.revision - Math.floor(nextRand() * 4));
-        const frame = { ...serverState, revision: staleRev, lightOn: staleRev === serverState.revision ? serverState.lightOn : !serverState.lightOn };
+        const frame = { ...serverState, revision: staleRev };
         store = receiveServerState(store, frame);
       } else {
-        // Simulate thermostat tick on server
         serverState = {
           ...serverState,
-          roomTempC: Number((20 + nextRand() * 8).toFixed(1)),
+          rooms: serverState.rooms.map((r) => ({
+            ...r,
+            roomTempC: Number((20 + nextRand() * 8).toFixed(1)),
+          })),
           revision: serverState.revision + 1,
         };
         store = receiveServerState(store, serverState);
@@ -228,7 +305,6 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
       seenConfirmedRevisions.push(confirmed.revision);
     }
 
-    // Drain remaining in-flight mutations, then simulate SSE reconnect full snapshot
     while (inFlight.length > 0) {
       const item = inFlight.pop()!;
       store = item.fail
@@ -238,33 +314,33 @@ describe('web/src/api/client — state ordering and HTTP/SSE transport', () => {
     store = receiveServerState(store, serverState);
 
     assert.equal(store.pending.length, 0);
-    assert.deepEqual(projectHomeState(store), serverState);
+    const finalProjected = projectHomeState(store)!;
+    assert.deepEqual(getLight(finalProjected), getLight(serverState));
+    assert.deepEqual(getAc(finalProjected), getAc(serverState));
+    assert.deepEqual(getBlind(finalProjected), getBlind(serverState));
+    assert.deepEqual(finalProjected, serverState);
   });
 
   it('reconciles SSE reconnect snapshots and subsequent PATCH responses after a server restart resets revision to 0', () => {
-    // Client is at pre-restart revision 5
     const preRestart = makeHomeState({ lightOn: true, roomTempC: 24, revision: 5 });
     let store = createOptimisticHomeState(preRestart);
 
-    // Server restarts -> SSE reconnect delivers authoritative snapshot at revision 0
     const reconnectSnap = makeHomeState({ lightOn: true, roomTempC: 28, revision: 0 });
     store = reconcileServerSnapshot(store, reconnectSnap);
     assert.deepEqual(projectHomeState(store), reconnectSnap);
 
-    // User toggles light off -> server responds with revision 1
-    const started = beginOptimisticMutation(store, { lightOn: false }, 42);
+    const started = beginOptimisticMutation(store, BEDROOM_LIGHT_ID, { on: false }, 42);
     store = started.store;
     assert.equal(started.id, 42);
-    assert.equal(projectHomeState(store)?.lightOn, false);
+    assert.equal(getLight(projectHomeState(store)!).on, false);
 
     const afterPatch = makeHomeState({ lightOn: false, roomTempC: 28, revision: 1 });
     store = resolveOptimisticMutation(store, started.id, afterPatch);
     assert.deepEqual(projectHomeState(store), afterPatch);
     assert.equal(store.pending.length, 0);
 
-    // If a PATCH races ahead of SSE reconnect after server restart, allowRevisionReset accepts rev 1
     let racingStore = createOptimisticHomeState(preRestart);
-    const racing = beginOptimisticMutation(racingStore, { lightOn: false }, 99);
+    const racing = beginOptimisticMutation(racingStore, BEDROOM_LIGHT_ID, { on: false }, 99);
     racingStore = resolveOptimisticMutation(racing.store, racing.id, afterPatch, {
       allowRevisionReset: true,
     });
