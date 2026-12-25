@@ -8,7 +8,9 @@ Clean rebuild of [Software-Engineering-SEM-2-Smart-Home-System](https://github.c
 
 - **Stack:** TypeScript, React, Three.js, Node.js, SQLite (`node:sqlite`), Server-Sent Events (SSE)
 - **Live Demo:** https://smart-home-weathered-brook-3598.fly.dev
-- **Demo Recording:** _Coming soon — attach a short GIF/video walkthrough here._
+- **Demo Recording:** [Full 1080p MP4](docs/demo.mp4)
+
+![Smart Home split view demo](docs/demo.gif)
 
 See [REQUIREMENTS.md](REQUIREMENTS.md) for scope, Non-Goals, and acceptance criteria.
 
