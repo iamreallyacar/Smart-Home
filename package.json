@@ -10,6 +10,7 @@
   "scripts": {
     "dev:server": "npm --workspace=server run dev",
     "dev:web": "npm --workspace=web run dev",
+    "start": "NODE_ENV=production npm --workspace=server run start",
     "build": "npm --workspace=shared run build && npm --workspace=server run build && npm --workspace=web run build",
     "typecheck": "npm --workspace=shared run typecheck && npm --workspace=server run typecheck && npm --workspace=web run typecheck",
     "lint": "eslint .",

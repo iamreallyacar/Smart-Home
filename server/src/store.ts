@@ -25,6 +25,13 @@ export const DEFAULT_APPLIANCE_STATE: PersistedApplianceState = {
 };
 
 export const DEFAULT_TEMP_STEP_C = 0.5;
+export const DEFAULT_SESSION_ID = 'default';
+export const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface SessionEntry {
+  state: HomeState;
+  lastSeenAt: number;
+}
 
 const ALLOWED_PATCH_KEYS = new Set([
   'lightOn',
@@ -120,37 +127,132 @@ export function stepRoomTemp(
 
 export class HomeStateStore {
   private readonly db: DatabaseSync;
-  private state: HomeState;
+  private readonly sessions = new Map<string, SessionEntry>();
   private readonly ambientTempC: number;
   private readonly tempStepC: number;
+  private readonly sessionTtlMs: number;
 
   constructor(
     dbPath: string,
-    options?: { ambientTempC?: number; tempStepC?: number },
+    options?: {
+      ambientTempC?: number;
+      tempStepC?: number;
+      sessionTtlMs?: number;
+    },
   ) {
     this.ambientTempC = options?.ambientTempC ?? DEFAULT_AMBIENT_TEMP_C;
     this.tempStepC = options?.tempStepC ?? DEFAULT_TEMP_STEP_C;
+    this.sessionTtlMs = options?.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
 
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
 
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS appliance_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        light_on INTEGER NOT NULL,
-        ac_on INTEGER NOT NULL,
-        ac_target_temp_c REAL NOT NULL,
-        blind_state TEXT NOT NULL CHECK (blind_state IN ('open', 'closed'))
-      );
-    `);
+    this.initSchema();
+    // Ensure default session is initialized immediately on startup
+    this.ensureSession(DEFAULT_SESSION_ID);
+  }
+
+  private initSchema(): void {
+    const cols = this.db
+      .prepare('PRAGMA table_info(appliance_state)')
+      .all() as Array<{ name: string }>;
+
+    if (cols.length === 0) {
+      this.db.exec(`
+        CREATE TABLE appliance_state (
+          session_id TEXT PRIMARY KEY,
+          light_on INTEGER NOT NULL,
+          ac_on INTEGER NOT NULL,
+          ac_target_temp_c REAL NOT NULL,
+          blind_state TEXT NOT NULL CHECK (blind_state IN ('open', 'closed')),
+          last_seen_at INTEGER NOT NULL
+        );
+      `);
+      return;
+    }
+
+    const hasSessionId = cols.some((col) => col.name === 'session_id');
+    if (hasSessionId) {
+      return;
+    }
+
+    // Migrate legacy v1 single-row table (id = 1) into session-keyed schema
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const legacyRow = this.db
+        .prepare(
+          'SELECT light_on, ac_on, ac_target_temp_c, blind_state FROM appliance_state WHERE id = 1',
+        )
+        .get() as
+        | {
+            light_on: number;
+            ac_on: number;
+            ac_target_temp_c: number;
+            blind_state: BlindState;
+          }
+        | undefined;
+
+      this.db.exec(`
+        DROP TABLE appliance_state;
+        CREATE TABLE appliance_state (
+          session_id TEXT PRIMARY KEY,
+          light_on INTEGER NOT NULL,
+          ac_on INTEGER NOT NULL,
+          ac_target_temp_c REAL NOT NULL,
+          blind_state TEXT NOT NULL CHECK (blind_state IN ('open', 'closed')),
+          last_seen_at INTEGER NOT NULL
+        );
+      `);
+
+      if (legacyRow) {
+        this.db
+          .prepare(
+            `INSERT INTO appliance_state (session_id, light_on, ac_on, ac_target_temp_c, blind_state, last_seen_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            DEFAULT_SESSION_ID,
+            legacyRow.light_on,
+            legacyRow.ac_on,
+            legacyRow.ac_target_temp_c,
+            legacyRow.blind_state,
+            now,
+          );
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  private ensureSession(
+    sessionId: string,
+    nowMs: number = Date.now(),
+    touch: boolean = true,
+  ): SessionEntry {
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      if (touch) {
+        existing.lastSeenAt = nowMs;
+        this.db
+          .prepare('UPDATE appliance_state SET last_seen_at = ? WHERE session_id = ?')
+          .run(nowMs, sessionId);
+      }
+      return existing;
+    }
 
     const row = this.db
       .prepare(
-        'SELECT light_on, ac_on, ac_target_temp_c, blind_state FROM appliance_state WHERE id = 1',
+        `SELECT light_on, ac_on, ac_target_temp_c, blind_state
+         FROM appliance_state
+         WHERE session_id = ?`,
       )
-      .get() as
+      .get(sessionId) as
       | {
           light_on: number;
           ac_on: number;
@@ -159,93 +261,199 @@ export class HomeStateStore {
         }
       | undefined;
 
+    let state: HomeState;
     if (row) {
-      this.state = {
+      state = {
         lightOn: Boolean(row.light_on),
         acOn: Boolean(row.ac_on),
         acTargetTempC: row.ac_target_temp_c,
         blindState: row.blind_state,
         roomTempC: this.ambientTempC,
         revision: 0,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
       };
+      if (touch) {
+        this.db
+          .prepare('UPDATE appliance_state SET last_seen_at = ? WHERE session_id = ?')
+          .run(nowMs, sessionId);
+      }
     } else {
       this.db
         .prepare(
-          `INSERT INTO appliance_state (id, light_on, ac_on, ac_target_temp_c, blind_state)
-           VALUES (1, ?, ?, ?, ?)`,
+          `INSERT INTO appliance_state (session_id, light_on, ac_on, ac_target_temp_c, blind_state, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
         )
         .run(
+          sessionId,
           DEFAULT_APPLIANCE_STATE.lightOn ? 1 : 0,
           DEFAULT_APPLIANCE_STATE.acOn ? 1 : 0,
           DEFAULT_APPLIANCE_STATE.acTargetTempC,
           DEFAULT_APPLIANCE_STATE.blindState,
+          nowMs,
         );
 
-      this.state = {
+      state = {
         ...DEFAULT_APPLIANCE_STATE,
         roomTempC: this.ambientTempC,
         revision: 0,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
       };
     }
+
+    const entry: SessionEntry = { state, lastSeenAt: nowMs };
+    this.sessions.set(sessionId, entry);
+    return entry;
   }
 
-  getState(): HomeState {
-    return { ...this.state };
+  getState(sessionId: string = DEFAULT_SESSION_ID): HomeState {
+    const entry = this.ensureSession(sessionId, Date.now(), true);
+    return { ...entry.state };
   }
 
-  applyPatch(patch: PatchHomeStateRequest): HomeState {
+  applyPatch(
+    patch: PatchHomeStateRequest,
+    sessionId: string = DEFAULT_SESSION_ID,
+  ): HomeState {
+    const nowMs = Date.now();
+    const entry = this.ensureSession(sessionId, nowMs, false);
     const next: HomeState = {
-      ...this.state,
+      ...entry.state,
       ...(patch.lightOn !== undefined ? { lightOn: patch.lightOn } : {}),
       ...(patch.acOn !== undefined ? { acOn: patch.acOn } : {}),
       ...(patch.acTargetTempC !== undefined
         ? { acTargetTempC: patch.acTargetTempC }
         : {}),
       ...(patch.blindState !== undefined ? { blindState: patch.blindState } : {}),
-      revision: this.state.revision + 1,
-      updatedAt: new Date().toISOString(),
+      revision: entry.state.revision + 1,
+      updatedAt: new Date(nowMs).toISOString(),
     };
 
     this.db
       .prepare(
         `UPDATE appliance_state
-         SET light_on = ?, ac_on = ?, ac_target_temp_c = ?, blind_state = ?
-         WHERE id = 1`,
+         SET light_on = ?, ac_on = ?, ac_target_temp_c = ?, blind_state = ?, last_seen_at = ?
+         WHERE session_id = ?`,
       )
       .run(
         next.lightOn ? 1 : 0,
         next.acOn ? 1 : 0,
         next.acTargetTempC,
         next.blindState,
+        nowMs,
+        sessionId,
       );
 
-    this.state = next;
-    return this.getState();
+    entry.state = next;
+    entry.lastSeenAt = nowMs;
+    return { ...entry.state };
   }
 
-  tickTemperature(): { changed: boolean; state: HomeState } {
+  tickTemperature(
+    sessionId: string = DEFAULT_SESSION_ID,
+  ): { changed: boolean; state: HomeState } {
+    const entry = this.ensureSession(sessionId, Date.now(), false);
     const nextTemp = stepRoomTemp(
-      this.state.roomTempC,
-      this.state.acOn,
-      this.state.acTargetTempC,
+      entry.state.roomTempC,
+      entry.state.acOn,
+      entry.state.acTargetTempC,
       this.ambientTempC,
       this.tempStepC,
     );
 
-    if (nextTemp === this.state.roomTempC) {
-      return { changed: false, state: this.getState() };
+    if (nextTemp === entry.state.roomTempC) {
+      return { changed: false, state: { ...entry.state } };
     }
 
-    this.state = {
-      ...this.state,
+    entry.state = {
+      ...entry.state,
       roomTempC: nextTemp,
-      revision: this.state.revision + 1,
+      revision: entry.state.revision + 1,
       updatedAt: new Date().toISOString(),
     };
 
-    return { changed: true, state: this.getState() };
+    return { changed: true, state: { ...entry.state } };
+  }
+
+  tickAllSessions(): Array<{
+    sessionId: string;
+    changed: boolean;
+    state: HomeState;
+  }> {
+    const results: Array<{
+      sessionId: string;
+      changed: boolean;
+      state: HomeState;
+    }> = [];
+    for (const sessionId of this.sessions.keys()) {
+      const result = this.tickTemperature(sessionId);
+      results.push({ sessionId, ...result });
+    }
+    return results;
+  }
+
+  getActiveSessionIds(): string[] {
+    return Array.from(this.sessions.keys());
+  }
+
+  hasSessionInDb(sessionId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 FROM appliance_state WHERE session_id = ?')
+      .get(sessionId);
+    return row !== undefined;
+  }
+
+  touchSession(sessionId: string, nowMs: number = Date.now()): void {
+    this.ensureSession(sessionId, nowMs, true);
+  }
+
+  pruneIdleSessions(
+    nowMs: number = Date.now(),
+    options?: {
+      ttlMs?: number;
+      protectedSessionIds?: ReadonlySet<string>;
+    },
+  ): string[] {
+    const ttlMs = options?.ttlMs ?? this.sessionTtlMs;
+    const cutoff = nowMs - ttlMs;
+    const protectedIds = options?.protectedSessionIds;
+
+    const expiredInDb = this.db
+      .prepare(
+        `SELECT session_id FROM appliance_state
+         WHERE session_id != ? AND last_seen_at <= ?`,
+      )
+      .all(DEFAULT_SESSION_ID, cutoff) as Array<{ session_id: string }>;
+
+    const prunedSet = new Set<string>();
+    for (const row of expiredInDb) {
+      if (protectedIds?.has(row.session_id)) {
+        continue;
+      }
+      prunedSet.add(row.session_id);
+    }
+
+    for (const [sessionId, entry] of this.sessions.entries()) {
+      if (sessionId === DEFAULT_SESSION_ID) continue;
+      if (protectedIds?.has(sessionId)) continue;
+      if (entry.lastSeenAt <= cutoff) {
+        prunedSet.add(sessionId);
+      }
+    }
+
+    if (prunedSet.size === 0) {
+      return [];
+    }
+
+    const deleteStmt = this.db.prepare(
+      'DELETE FROM appliance_state WHERE session_id = ?',
+    );
+    const pruned = Array.from(prunedSet);
+    for (const sessionId of pruned) {
+      deleteStmt.run(sessionId);
+      this.sessions.delete(sessionId);
+    }
+
+    return pruned;
   }
 
   close(): void {

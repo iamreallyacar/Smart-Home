@@ -49,10 +49,10 @@ Give a resident or live-demo visitor a self-contained smart home web app for one
 ## v1.5 — Showcase, Interactivity & Hosted Demo
 
 ### Slice 4 — Isolated Visitor Sessions & Production Serving (Backend)
-- [ ] Key SQLite persistence, SSE fan-out, and temperature simulation by `session_id` (defaulting to `'default'` when no session cookie is provided so existing v1 tests and direct API clients remain compatible).
-- [ ] Automatically issue an opaque `HttpOnly; SameSite=Lax` session cookie (`smarthome_sid`) so each visitor gets an isolated bedroom synced across their own `/`, `/panel`, and `/scene` tabs, and prune idle non-default sessions on a configurable TTL.
-- [ ] Serve the built `web/dist` SPA from the Node backend in production mode with same-origin `PATCH` validation supporting deployed hosts (not just `localhost`), and add a `Dockerfile` and production start script.
-- [ ] Cover multi-session isolation, concurrent updates across sessions, and idle session TTL pruning with automated tests (including a deterministic-seed fuzz/chaos test).
+- [x] Key SQLite persistence, SSE fan-out, and temperature simulation by `session_id` (defaulting to `'default'` when no session cookie is provided so existing v1 tests and direct API clients remain compatible).
+- [x] Automatically issue an opaque `HttpOnly; SameSite=Lax` session cookie (`smarthome_sid`) so each visitor gets an isolated bedroom synced across their own `/`, `/panel`, and `/scene` tabs, and prune idle non-default sessions on a configurable TTL.
+- [x] Serve the built `web/dist` SPA from the Node backend in production mode with same-origin `PATCH` validation supporting deployed hosts (not just `localhost`), and add a `Dockerfile` and production start script.
+- [x] Cover multi-session isolation, concurrent updates across sessions, and idle session TTL pruning with automated tests (including a deterministic-seed fuzz/chaos test).
 
 ### Slice 5 — Split-View Landing (`/`), Clickable 3D & UI Resilience
 - [ ] Route `/` to a side-by-side split view pairing the Control Panel and 3D Bedroom Diorama while keeping standalone `/panel` and `/scene` routes working and preserving strict `web/src/panel/` ↔ `web/src/scene/` module isolation.

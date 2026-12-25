@@ -1,25 +1,36 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { HomeState } from '@smart-home/shared';
 import {
+  DEFAULT_SESSION_ID,
+  DEFAULT_SESSION_TTL_MS,
   DEFAULT_TEMP_STEP_C,
   HomeStateStore,
   validatePatchRequest,
 } from './store.js';
 
+export const SESSION_COOKIE_NAME = 'smarthome_sid';
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+
 export interface CreateAppOptions {
   dbPath?: string;
   tickIntervalMs?: number;
   keepAliveIntervalMs?: number;
+  pruneIntervalMs?: number;
+  sessionTtlMs?: number;
   tempStepC?: number;
   startSimulation?: boolean;
+  staticDir?: string;
 }
 
 export interface ServerInstance {
   app: express.Express;
   store: HomeStateStore;
-  broadcast: (state: HomeState) => void;
-  tick: () => { changed: boolean; state: HomeState };
+  broadcast: (state: HomeState, sessionId?: string) => void;
+  tick: (sessionId?: string) => { changed: boolean; state: HomeState };
+  pruneIdleSessions: (nowMs?: number) => string[];
   close: () => void;
 }
 
@@ -29,55 +40,193 @@ export const DEFAULT_DB_PATH = path.resolve(
   'smart-home.db',
 );
 
+export const DEFAULT_STATIC_DIR = path.resolve(
+  import.meta.dirname,
+  '..',
+  '..',
+  'web',
+  'dist',
+);
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!header) return result;
+  for (const part of header.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex === -1) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const rawValue = part.slice(eqIndex + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawValue);
+    } catch {
+      result[key] = rawValue;
+    }
+  }
+  return result;
+}
+
+export function getValidSessionCookie(req: Request): string | undefined {
+  const cookies = parseCookies(req.headers.cookie);
+  const sid = cookies[SESSION_COOKIE_NAME];
+  if (typeof sid === 'string' && SESSION_ID_RE.test(sid)) {
+    return sid;
+  }
+  return undefined;
+}
+
+export function resolveApiSessionId(req: Request): string {
+  return getValidSessionCookie(req) ?? DEFAULT_SESSION_ID;
+}
+
+function generateSessionId(): string {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
+function isSecureRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string') {
+    const first = proto.split(',')[0]?.trim().toLowerCase();
+    return first === 'https';
+  }
+  return false;
+}
+
+function setSessionCookie(req: Request, res: Response, sessionId: string): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionId)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function parsePositiveIntEnv(name: string): number | undefined {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0) {
+    return Math.floor(num);
+  }
+  return undefined;
+}
+
 export function createApp(options: CreateAppOptions = {}): ServerInstance {
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? DEFAULT_DB_PATH;
   const tickIntervalMs = options.tickIntervalMs ?? 2000;
   const keepAliveIntervalMs = options.keepAliveIntervalMs ?? 25000;
+  const sessionTtlMs =
+    options.sessionTtlMs ??
+    parsePositiveIntEnv('SESSION_TTL_MS') ??
+    DEFAULT_SESSION_TTL_MS;
+  const pruneIntervalMs =
+    options.pruneIntervalMs ?? Math.max(10, Math.min(sessionTtlMs, 60_000));
   const tempStepC = options.tempStepC ?? DEFAULT_TEMP_STEP_C;
   const startSimulation = options.startSimulation ?? true;
+  const resolvedStaticDir =
+    options.staticDir ??
+    process.env.STATIC_DIR ??
+    (process.env.NODE_ENV === 'production' ? DEFAULT_STATIC_DIR : undefined);
 
-  const store = new HomeStateStore(dbPath, { tempStepC });
-  const sseClients = new Set<Response>();
+  const store = new HomeStateStore(dbPath, { tempStepC, sessionTtlMs });
+  const sseClientsBySession = new Map<string, Set<Response>>();
 
-  const writeSse = (client: Response, payload: string) => {
+  const addSseClient = (sessionId: string, client: Response) => {
+    let clients = sseClientsBySession.get(sessionId);
+    if (!clients) {
+      clients = new Set<Response>();
+      sseClientsBySession.set(sessionId, clients);
+    }
+    clients.add(client);
+  };
+
+  const removeSseClient = (sessionId: string, client: Response) => {
+    const clients = sseClientsBySession.get(sessionId);
+    if (!clients) return;
+    clients.delete(client);
+    if (clients.size === 0) {
+      sseClientsBySession.delete(sessionId);
+    }
+  };
+
+  const writeSse = (sessionId: string, client: Response, payload: string) => {
     if (client.writableEnded || client.destroyed) {
-      sseClients.delete(client);
+      removeSseClient(sessionId, client);
       return;
     }
     try {
       client.write(payload);
     } catch {
-      sseClients.delete(client);
+      removeSseClient(sessionId, client);
     }
   };
 
-  const broadcast = (state: HomeState) => {
+  const broadcast = (
+    state: HomeState,
+    sessionId: string = DEFAULT_SESSION_ID,
+  ) => {
+    const clients = sseClientsBySession.get(sessionId);
+    if (!clients) return;
     const payload = `data: ${JSON.stringify(state)}\n\n`;
-    for (const client of sseClients) {
-      writeSse(client, payload);
+    for (const client of clients) {
+      writeSse(sessionId, client, payload);
     }
   };
 
-  const tick = () => {
-    const result = store.tickTemperature();
-    if (result.changed) {
-      broadcast(result.state);
+  const tick = (sessionId?: string): { changed: boolean; state: HomeState } => {
+    if (sessionId !== undefined) {
+      const result = store.tickTemperature(sessionId);
+      if (result.changed) {
+        broadcast(result.state, sessionId);
+      }
+      return result;
     }
-    return result;
+
+    const results = store.tickAllSessions();
+    let defaultResult: { changed: boolean; state: HomeState } | undefined;
+    for (const item of results) {
+      if (item.changed) {
+        broadcast(item.state, item.sessionId);
+      }
+      if (item.sessionId === DEFAULT_SESSION_ID) {
+        defaultResult = { changed: item.changed, state: item.state };
+      }
+    }
+    return defaultResult ?? store.tickTemperature(DEFAULT_SESSION_ID);
+  };
+
+  const pruneIdleSessions = (nowMs: number = Date.now()): string[] => {
+    const protectedSessionIds = new Set<string>(sseClientsBySession.keys());
+    return store.pruneIdleSessions(nowMs, {
+      ttlMs: sessionTtlMs,
+      protectedSessionIds,
+    });
   };
 
   const app = express();
   app.use(express.json());
 
-  // Reject cross-origin state-changing requests (same-origin Vite proxy or localhost only)
-  const isAllowedOrigin = (origin: string): boolean => {
+  // Reject cross-origin state-changing requests (allow localhost dev and same-origin deployed host)
+  const isAllowedOrigin = (origin: string, req: Request): boolean => {
     try {
       const parsed = new URL(origin);
-      return (
+      if (
         parsed.hostname === 'localhost' ||
         parsed.hostname === '127.0.0.1' ||
         parsed.hostname === '[::1]'
-      );
+      ) {
+        return true;
+      }
+      const host = req.headers.host;
+      if (typeof host === 'string' && host.length > 0 && parsed.host === host) {
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -107,13 +256,14 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     res.json({ ok: true });
   });
 
-  app.get('/api/state', (_req, res) => {
-    res.json(store.getState());
+  app.get('/api/state', (req, res) => {
+    const sessionId = resolveApiSessionId(req);
+    res.json(store.getState(sessionId));
   });
 
   app.patch('/api/state', (req, res) => {
     const origin = req.headers.origin;
-    if (typeof origin === 'string' && !isAllowedOrigin(origin)) {
+    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
       res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
       return;
     }
@@ -124,49 +274,87 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
       return;
     }
 
-    const updated = store.applyPatch(validation.patch);
-    broadcast(updated);
+    const sessionId = resolveApiSessionId(req);
+    const updated = store.applyPatch(validation.patch, sessionId);
+    broadcast(updated, sessionId);
     res.json(updated);
   });
 
   app.get('/api/events', (req, res) => {
+    const sessionId = resolveApiSessionId(req);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
-    sseClients.add(res);
-    writeSse(res, `data: ${JSON.stringify(store.getState())}\n\n`);
+    addSseClient(sessionId, res);
+    writeSse(
+      sessionId,
+      res,
+      `data: ${JSON.stringify(store.getState(sessionId))}\n\n`,
+    );
 
-    const removeClient = () => {
-      sseClients.delete(res);
+    const onClose = () => {
+      removeSseClient(sessionId, res);
     };
-    req.on('close', removeClient);
-    res.on('error', removeClient);
+    req.on('close', onClose);
+    res.on('error', onClose);
   });
+
+  // Unknown API routes return JSON 404 rather than SPA fallback HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Not found.' });
+  });
+
+  // Serve built SPA in production mode (or when staticDir is provided)
+  if (resolvedStaticDir && fs.existsSync(resolvedStaticDir)) {
+    const indexPath = path.join(resolvedStaticDir, 'index.html');
+    app.use(express.static(resolvedStaticDir, { index: false }));
+
+    if (fs.existsSync(indexPath)) {
+      app.get('/{*splat}', (req, res) => {
+        let sessionId = getValidSessionCookie(req);
+        if (!sessionId) {
+          sessionId = generateSessionId();
+          setSessionCookie(req, res, sessionId);
+        }
+        store.touchSession(sessionId);
+        res.sendFile(indexPath);
+      });
+    }
+  }
 
   let simTimer: NodeJS.Timeout | undefined;
   let keepAliveTimer: NodeJS.Timeout | undefined;
+  let pruneTimer: NodeJS.Timeout | undefined;
 
   if (startSimulation) {
-    simTimer = setInterval(tick, tickIntervalMs);
+    simTimer = setInterval(() => tick(), tickIntervalMs);
     keepAliveTimer = setInterval(() => {
-      for (const client of sseClients) {
-        writeSse(client, ': keep-alive\n\n');
+      for (const [sessionId, clients] of sseClientsBySession.entries()) {
+        for (const client of clients) {
+          writeSse(sessionId, client, ': keep-alive\n\n');
+        }
       }
     }, keepAliveIntervalMs);
+    pruneTimer = setInterval(() => {
+      pruneIdleSessions();
+    }, pruneIntervalMs);
   }
 
   const close = () => {
     if (simTimer) clearInterval(simTimer);
     if (keepAliveTimer) clearInterval(keepAliveTimer);
-    for (const client of sseClients) {
-      client.end();
+    if (pruneTimer) clearInterval(pruneTimer);
+    for (const clients of sseClientsBySession.values()) {
+      for (const client of clients) {
+        client.end();
+      }
     }
-    sseClients.clear();
+    sseClientsBySession.clear();
     store.close();
   };
 
-  return { app, store, broadcast, tick, close };
+  return { app, store, broadcast, tick, pruneIdleSessions, close };
 }
