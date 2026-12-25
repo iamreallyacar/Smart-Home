@@ -93,7 +93,7 @@ Give a resident or live-demo visitor a self-contained smart home web app—pairi
 - [x] Cover multi-room device updates, door-coupled thermal invariants, and concurrent cross-room mutations with automated and deterministic chaos tests.
 
 ### Slice 10 — Atomic Scenes, Built-In Hysteresis Rules, Activity Log & Live Energy Tracking
-- [ ] Add built-in quick scenes (`Sleep`, `Away`, `Home`) executed via `POST /api/scenes/:id/apply` inside a single SQLite transaction and broadcast as one SSE revision so the 3D diorama transitions every device together without intermediate flickers.
-- [ ] Add built-in toggleable hysteresis automation rules (e.g., Auto-Cool and Solar Blind Guard) toggled via `PATCH /api/rules/:id`, paired with a manual-override cooldown, visible override badge, and capped rolling activity log showing why devices changed on their own.
-- [ ] Add a deterministic live wattage (`W`) and simulated daily energy (`kWh`) estimator per device and room persisted with session state and surfaced in `web/src/panel/`.
-- [ ] Extend `chaos.test.ts` and `sseChaos.test.ts` to assert V2 invariants (zero rapid rule oscillation under hysteresis + override cooldown, atomic scene application, and bounded telemetry/activity-log counts), and update `README.md` with V2 architecture and feature notes.
+- [x] Add built-in quick scenes (`Sleep`, `Away`, `Home`) executed via `POST /api/scenes/:id/apply` inside a single SQLite transaction and broadcast as one SSE revision so the 3D diorama transitions every device together without intermediate flickers.
+- [x] Add built-in toggleable hysteresis automation rules (e.g., Auto-Cool and Solar Blind Guard) toggled via `PATCH /api/rules/:id`, paired with a manual-override cooldown, visible override badge, and capped rolling activity log showing why devices changed on their own.
+- [x] Add a deterministic live wattage (`W`) and simulated daily energy (`kWh`) estimator per device and room persisted with session state and surfaced in `web/src/panel/`.
+- [x] Extend `chaos.test.ts` and `sseChaos.test.ts` to assert V2 invariants (zero rapid rule oscillation under hysteresis + override cooldown, atomic scene application, and bounded telemetry/activity-log counts), and update `README.md` with V2 architecture and feature notes.

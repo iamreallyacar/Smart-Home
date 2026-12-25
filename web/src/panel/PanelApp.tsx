@@ -1,10 +1,12 @@
 import {
   AC_MAX_TEMP_C,
   AC_MIN_TEMP_C,
+  BUILT_IN_SCENES,
   CONNECTING_DOOR_ID,
   LIGHT_MAX_BRIGHTNESS,
   LIGHT_MIN_BRIGHTNESS,
   SIM_SPEEDS,
+  computeDeviceWatts,
   formatSimClock,
   type AcDevice,
   type BlindDevice,
@@ -57,6 +59,8 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
     setActiveRoomId,
     updateDevice,
     updateSim,
+    applyScene,
+    updateRule,
     dismissError,
   } = useHomeState();
 
@@ -85,6 +89,20 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
     (d): d is DoorSensorDevice =>
       d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
   );
+
+  const getOverrideRemaining = (deviceId: string): number | null => {
+    if (!state) return null;
+    const found = state.overrides.find(
+      (o) => o.deviceId === deviceId && o.untilSimTimeMin > state.sim.simTimeMin,
+    );
+    if (!found) return null;
+    return Math.ceil(found.untilSimTimeMin - state.sim.simTimeMin);
+  };
+
+  const acOverrideMin = ac ? getOverrideRemaining(ac.id) : null;
+  const blindOverrideMin = blind ? getOverrideRemaining(blind.id) : null;
+  const lightWatts = light ? computeDeviceWatts(light) : 0;
+  const acWatts = ac ? computeDeviceWatts(ac) : 0;
 
   const adjustTargetTemp = (delta: number) => {
     if (!ac) return;
@@ -190,13 +208,41 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
             </div>
           </section>
 
+          {/* Quick Scenes */}
+          <section className="device-card" aria-label="Quick scenes">
+            <div className="device-card__top">
+              <div>
+                <h2 className="device-card__label">Quick Scenes</h2>
+                <p className="device-card__meta">
+                  Apply all room devices atomically in one transaction
+                </p>
+              </div>
+              <span className="device-badge">Atomic</span>
+            </div>
+            <div className="scene-grid">
+              {BUILT_IN_SCENES.map((scene) => (
+                <button
+                  key={scene.id}
+                  type="button"
+                  className="scene-btn"
+                  onClick={() => void applyScene(scene.id)}
+                >
+                  <span className="scene-btn__name">{scene.name}</span>
+                  <span className="scene-btn__desc">{scene.description}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+
           <section className="device-grid" aria-label={`${activeRoom.name} devices`}>
           {/* Room Light (Dimmable) */}
           <article className="device-card">
             <div className="device-card__top">
               <div>
                 <h2 className="device-card__label">{light.label}</h2>
-                <p className="device-card__meta">Main ceiling fixture (dimmable)</p>
+                <p className="device-card__meta">
+                  Main ceiling fixture · {lightWatts.toFixed(1)} W
+                </p>
               </div>
               <span
                 className={`device-badge ${light.on ? 'device-badge--warm' : ''}`}
@@ -239,14 +285,24 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
               <div>
                 <h2 className="device-card__label">{ac.label}</h2>
                 <p className="device-card__meta">
-                  Target range {AC_MIN_TEMP_C}°C–{AC_MAX_TEMP_C}°C
+                  Target {AC_MIN_TEMP_C}°C–{AC_MAX_TEMP_C}°C · {acWatts.toFixed(0)} W
                 </p>
               </div>
-              <span
-                className={`device-badge ${ac.on ? 'device-badge--active' : ''}`}
-              >
-                {ac.on ? 'On' : 'Off'}
-              </span>
+              <div className="device-badges">
+                {acOverrideMin !== null && (
+                  <span
+                    className="device-badge device-badge--override"
+                    title="Automation paused due to manual override"
+                  >
+                    Override · {acOverrideMin}m
+                  </span>
+                )}
+                <span
+                  className={`device-badge ${ac.on ? 'device-badge--active' : ''}`}
+                >
+                  {ac.on ? 'On' : 'Off'}
+                </span>
+              </div>
             </div>
 
             <button
@@ -308,11 +364,21 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
                 <h2 className="device-card__label">{blind.label}</h2>
                 <p className="device-card__meta">Binary open / closed</p>
               </div>
-              <span
-                className={`device-badge ${blind.state === 'open' ? 'device-badge--active' : ''}`}
-              >
-                {blind.state === 'open' ? 'Open' : 'Closed'}
-              </span>
+              <div className="device-badges">
+                {blindOverrideMin !== null && (
+                  <span
+                    className="device-badge device-badge--override"
+                    title="Automation paused due to manual override"
+                  >
+                    Override · {blindOverrideMin}m
+                  </span>
+                )}
+                <span
+                  className={`device-badge ${blind.state === 'open' ? 'device-badge--active' : ''}`}
+                >
+                  {blind.state === 'open' ? 'Open' : 'Closed'}
+                </span>
+              </div>
             </div>
             <button
               type="button"
@@ -398,6 +464,124 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
               <span className="device-badge">Telemetry</span>
             </div>
             <TelemetryChart samples={history} />
+          </section>
+
+          {/* Live Energy & Daily Usage */}
+          <section className="device-card" aria-label="Energy tracking">
+            <div className="device-card__top">
+              <div>
+                <h2 className="device-card__label">Energy Usage</h2>
+                <p className="device-card__meta">
+                  Deterministic live draw and simulated daily total
+                </p>
+              </div>
+              <span className="device-badge">Day {state.energy.dayIndex + 1}</span>
+            </div>
+            <div className="energy-summary">
+              <div className="energy-stat">
+                <span className="energy-stat__value">
+                  {state.energy.totalWatts.toFixed(1)} W
+                </span>
+                <span className="energy-stat__label">Live home power</span>
+              </div>
+              <div className="energy-stat">
+                <span className="energy-stat__value">
+                  {state.energy.dailyKwh.toFixed(3)} kWh
+                </span>
+                <span className="energy-stat__label">Simulated today</span>
+              </div>
+            </div>
+            <div className="energy-rooms">
+              {state.rooms.map((room) => (
+                <span key={room.id} className="energy-room-pill">
+                  {room.name}: {(state.energy.roomWatts[room.id] ?? 0).toFixed(1)} W ·{' '}
+                  {(state.energy.roomDailyKwh[room.id] ?? 0).toFixed(3)} kWh
+                </span>
+              ))}
+            </div>
+          </section>
+
+          {/* Built-in Hysteresis Automation Rules */}
+          <section className="device-card" aria-label="Automation rules">
+            <div className="device-card__top">
+              <div>
+                <h2 className="device-card__label">Smart Rules</h2>
+                <p className="device-card__meta">
+                  Built-in hysteresis automations with manual-override cooldown
+                </p>
+              </div>
+              <span className="device-badge">Hysteresis</span>
+            </div>
+            <div className="rules-list">
+              {state.rules.map((rule) => {
+                const activeRuleOverrides = state.overrides.filter(
+                  (o) =>
+                    o.ruleId === rule.id &&
+                    o.untilSimTimeMin > state.sim.simTimeMin,
+                );
+                return (
+                  <div key={rule.id} className="rule-row">
+                    <div className="rule-row__info">
+                      <div className="rule-row__title">
+                        <span>{rule.name}</span>
+                        {activeRuleOverrides.length > 0 && (
+                          <span className="device-badge device-badge--override">
+                            Override active
+                          </span>
+                        )}
+                      </div>
+                      <span className="device-card__meta">{rule.description}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`toggle-btn rule-toggle-btn ${rule.enabled ? 'toggle-btn--on' : ''}`}
+                      aria-pressed={rule.enabled}
+                      onClick={() =>
+                        void updateRule(rule.id, { enabled: !rule.enabled })
+                      }
+                    >
+                      {rule.enabled ? 'Enabled' : 'Enable'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Activity Log */}
+          <section className="device-card" aria-label="Activity log">
+            <div className="device-card__top">
+              <div>
+                <h2 className="device-card__label">Activity Log</h2>
+                <p className="device-card__meta">
+                  Rolling history of scenes, rules, and automation actions
+                </p>
+              </div>
+              <span className="device-badge">
+                {state.activityLog.length} events
+              </span>
+            </div>
+            {state.activityLog.length === 0 ? (
+              <p className="device-card__meta">
+                No recent scene or automation events yet.
+              </p>
+            ) : (
+              <ul className="activity-list">
+                {state.activityLog.map((entry) => (
+                  <li key={entry.id} className="activity-item">
+                    <span className="activity-item__time">
+                      {formatSimClock(entry.simTimeMin)}
+                    </span>
+                    <span
+                      className={`activity-item__source activity-item__source--${entry.source}`}
+                    >
+                      {entry.source}
+                    </span>
+                    <span className="activity-item__text">{entry.summary}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         </div>
       )}

@@ -12,16 +12,21 @@ import {
   BEDROOM_ROOM_ID,
   type DevicePatch,
   type HomeState,
+  type RuleId,
+  type RulePatch,
+  type SceneId,
   type SimPatch,
   type TelemetrySample,
 } from '@smart-home/shared';
 import {
   appendTelemetrySample,
+  applyScene as postApplyScene,
   beginOptimisticMutation,
   createOptimisticHomeState,
   fetchHistory,
   fetchHomeState,
   patchDeviceState,
+  patchRuleState,
   patchSimState,
   projectHomeState,
   receiveServerState,
@@ -43,6 +48,8 @@ export interface HomeStateContextValue {
   setActiveRoomId: (roomId: string) => void;
   updateDevice: (deviceId: string, patch: DevicePatch) => Promise<void>;
   updateSim: (patch: SimPatch) => Promise<void>;
+  applyScene: (sceneId: SceneId) => Promise<void>;
+  updateRule: (ruleId: RuleId, patch: RulePatch) => Promise<void>;
   dismissError: () => void;
 }
 
@@ -260,6 +267,60 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
     return run;
   }, []);
 
+  const applyScene = useCallback((sceneId: SceneId) => {
+    setError(null);
+    const run = patchQueueRef.current.then(async () => {
+      try {
+        const updated = await postApplyScene(sceneId);
+        if (!activeRef.current) return;
+        const shouldReconcile = needsResyncRef.current;
+        needsResyncRef.current = false;
+        setStore((prev) =>
+          shouldReconcile
+            ? reconcileServerSnapshot(prev, updated)
+            : receiveServerState(prev, updated),
+        );
+      } catch (err: unknown) {
+        if (!activeRef.current) return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to apply scene.',
+        );
+      }
+    });
+
+    patchQueueRef.current = run;
+    return run;
+  }, []);
+
+  const updateRule = useCallback((ruleId: RuleId, patch: RulePatch) => {
+    setError(null);
+    const run = patchQueueRef.current.then(async () => {
+      try {
+        const updated = await patchRuleState(ruleId, patch);
+        if (!activeRef.current) return;
+        const shouldReconcile = needsResyncRef.current;
+        needsResyncRef.current = false;
+        setStore((prev) =>
+          shouldReconcile
+            ? reconcileServerSnapshot(prev, updated)
+            : receiveServerState(prev, updated),
+        );
+      } catch (err: unknown) {
+        if (!activeRef.current) return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to update automation rule.',
+        );
+      }
+    });
+
+    patchQueueRef.current = run;
+    return run;
+  }, []);
+
   const dismissError = useCallback(() => {
     setError(null);
   }, []);
@@ -289,6 +350,8 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
       setActiveRoomId,
       updateDevice,
       updateSim,
+      applyScene,
+      updateRule,
       dismissError,
     }),
     [
@@ -300,6 +363,8 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
       setActiveRoomId,
       updateDevice,
       updateSim,
+      applyScene,
+      updateRule,
       dismissError,
     ],
   );

@@ -8,6 +8,9 @@ import {
   type DoorSensorPatch,
   type HistoryResponse,
   type HomeState,
+  type RuleId,
+  type RulePatch,
+  type SceneId,
   type SimPatch,
   type TelemetrySample,
 } from '@smart-home/shared';
@@ -233,6 +236,49 @@ export async function patchSimState(patch: SimPatch): Promise<HomeState> {
   });
   if (!res.ok) {
     let message = `Simulation update failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) {
+        message = body.error;
+      }
+    } catch {
+      // ignore non-JSON error bodies
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as HomeState;
+}
+
+export async function applyScene(sceneId: SceneId): Promise<HomeState> {
+  const res = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/apply`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    let message = `Scene apply failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) {
+        message = body.error;
+      }
+    } catch {
+      // ignore non-JSON error bodies
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as HomeState;
+}
+
+export async function patchRuleState(
+  ruleId: RuleId,
+  patch: RulePatch,
+): Promise<HomeState> {
+  const res = await fetch(`/api/rules/${encodeURIComponent(ruleId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    let message = `Rule update failed (${res.status})`;
     try {
       const body = (await res.json()) as { error?: string };
       if (body.error) {

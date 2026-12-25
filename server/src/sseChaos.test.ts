@@ -12,12 +12,18 @@ import {
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  BUILT_IN_SCENES,
+  DEFAULT_ACTIVITY_LOG_MAX,
   DEFAULT_AMBIENT_TEMP_C,
   LIGHT_MAX_BRIGHTNESS,
   LIGHT_MIN_BRIGHTNESS,
   ROOM_MAX_TEMP_C,
   ROOM_MIN_TEMP_C,
   SIM_SPEEDS,
+  type AcDevice,
+  type BlindDevice,
+  type DimmableLightDevice,
+  type DoorSensorDevice,
   type HomeState,
 } from '@smart-home/shared';
 import { createApp } from './app.js';
@@ -261,6 +267,69 @@ describe('V2 Slice 7 — deterministic-seed SSE live-sync fuzz/chaos test', () =
       for (const reader of readers) {
         await reader.close();
       }
+      instance.close();
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('V2 Slice 10 — atomic scene SSE broadcast & bounded activity log', () => {
+  it('broadcasts each applied scene as exactly one SSE frame with all target devices updated', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smart-home-s10-sse-'));
+    const dbPath = path.join(dir, 's10-sse.db');
+    const instance = createApp({ dbPath, startSimulation: false });
+    const server = http.createServer(instance.app);
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const reader = await openSseReader(baseUrl);
+
+    try {
+      const initial = await reader.next();
+      assertValidHomeState(initial, 's10 initial');
+      let lastRevision = initial.revision;
+
+      for (const scene of BUILT_IN_SCENES) {
+        const res = await fetch(`${baseUrl}/api/scenes/${scene.id}/apply`, {
+          method: 'POST',
+        });
+        assert.equal(res.status, 200);
+        const httpState = (await res.json()) as HomeState;
+
+        const sseState = await reader.next();
+        assertValidHomeState(sseState, `scene ${scene.id}`);
+        assert.equal(sseState.revision, lastRevision + 1);
+        assert.deepEqual(sseState, httpState);
+        lastRevision = sseState.revision;
+
+        for (const update of scene.updates) {
+          const dev = sseState.devices.find((d) => d.id === update.deviceId);
+          assert.ok(dev, `missing device ${update.deviceId}`);
+          for (const [key, value] of Object.entries(update.patch)) {
+            assert.equal(
+              (
+                dev as DimmableLightDevice &
+                  AcDevice &
+                  BlindDevice &
+                  DoorSensorDevice &
+                  Record<string, unknown>
+              )[key],
+              value,
+              `scene ${scene.id} device ${update.deviceId} field ${key}`,
+            );
+          }
+        }
+        assert.ok(sseState.activityLog.length <= DEFAULT_ACTIVITY_LOG_MAX);
+        assert.equal(sseState.activityLog[0]?.source, 'scene');
+        assert.equal(sseState.activityLog[0]?.sceneId, scene.id);
+      }
+    } finally {
+      await reader.close();
       instance.close();
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),

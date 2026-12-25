@@ -320,6 +320,44 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     res.json(result.state);
   });
 
+  app.post('/api/scenes/:id/apply', (req, res) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
+      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+      return;
+    }
+
+    const sceneId = req.params.id;
+    const sessionId = resolveApiSessionId(req);
+    const result = store.applyScene(sceneId, sessionId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    broadcast(result.state, sessionId);
+    res.json(result.state);
+  });
+
+  app.patch('/api/rules/:id', (req, res) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
+      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+      return;
+    }
+
+    const ruleId = req.params.id;
+    const sessionId = resolveApiSessionId(req);
+    const result = store.updateRule(ruleId, req.body, sessionId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    broadcast(result.state, sessionId);
+    res.json(result.state);
+  });
+
   app.get('/api/history', (req, res) => {
     const sessionId = resolveApiSessionId(req);
     const rawRoomId = req.query.roomId;

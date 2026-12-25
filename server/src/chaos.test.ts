@@ -8,11 +8,15 @@ import type { AddressInfo } from 'node:net';
 import {
   AC_MAX_TEMP_C,
   AC_MIN_TEMP_C,
+  AUTO_COOL_OFF_TEMP_C,
+  AUTO_COOL_ON_TEMP_C,
   BEDROOM_AC_ID,
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  BUILT_IN_SCENES,
   CONNECTING_DOOR_ID,
+  DEFAULT_ACTIVITY_LOG_MAX,
   DEFAULT_AMBIENT_TEMP_C,
   LIVING_AC_ID,
   LIVING_BLIND_ID,
@@ -20,6 +24,7 @@ import {
   LIVING_ROOM_ID,
   ROOM_MAX_TEMP_C,
   ROOM_MIN_TEMP_C,
+  SCENE_IDS,
   SIM_SPEEDS,
   type AcDevice,
   type BlindDevice,
@@ -424,6 +429,188 @@ describe('Slice 9 — Multi-room concurrent cross-room mutations & door bleed ch
               `seed ${seed} round ${round}: ${roomId} telemetry ${rowCount} > ${maxSamples}`,
             );
           }
+        }
+      } finally {
+        instance.close();
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        );
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+});
+
+describe('Slice 10 — Atomic scenes, hysteresis rules, override cooldown & energy chaos', () => {
+  it('enforces atomic scene application, zero rapid rule oscillation, bounded logs/telemetry, and energy monotonicity', async () => {
+    const seeds = [20261227, 31415];
+    const maxSamples = 20;
+
+    for (const seed of seeds) {
+      const rng = createRng(seed);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smart-home-s10-chaos-'));
+      const dbPath = path.join(dir, 's10-chaos.db');
+
+      const instance = createApp({
+        dbPath,
+        startSimulation: false,
+        maxTelemetrySamples: maxSamples,
+      });
+      const server = http.createServer(instance.app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      try {
+        // Validate 404/400 on unknown scene/rule and invalid rule payload
+        assert.equal(
+          (await fetch(`${baseUrl}/api/scenes/nonexistent/apply`, { method: 'POST' })).status,
+          404,
+        );
+        assert.equal(
+          (
+            await fetch(`${baseUrl}/api/rules/nonexistent`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: true }),
+            })
+          ).status,
+          404,
+        );
+        assert.equal(
+          (
+            await fetch(`${baseUrl}/api/rules/auto-cool`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: 'yes' }),
+            })
+          ).status,
+          400,
+        );
+
+        // Atomic scene application bumps revision exactly once and applies every update
+        const beforeScene = instance.store.getState();
+        const sceneRes = await fetch(`${baseUrl}/api/scenes/home/apply`, {
+          method: 'POST',
+        });
+        assert.equal(sceneRes.status, 200);
+        const afterScene = (await sceneRes.json()) as HomeState;
+        assert.equal(afterScene.revision, beforeScene.revision + 1);
+        const homeDef = BUILT_IN_SCENES.find((s) => s.id === 'home')!;
+        for (const u of homeDef.updates) {
+          const dev = afterScene.devices.find((d) => d.id === u.deviceId);
+          assert.ok(dev);
+          for (const [k, v] of Object.entries(u.patch)) {
+            assert.equal((dev as unknown as Record<string, unknown>)[k], v);
+          }
+        }
+
+        // Enable both built-in hysteresis rules
+        for (const ruleId of ['auto-cool', 'solar-blind-guard']) {
+          const r = await fetch(`${baseUrl}/api/rules/${ruleId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true }),
+          });
+          assert.equal(r.status, 200);
+        }
+
+        // Manual override cooldown prevents immediate automation flip
+        const beforeOverride = await fetch(`${baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ on: false }),
+        });
+        assert.equal(beforeOverride.status, 200);
+        const overrideState = (await beforeOverride.json()) as HomeState;
+        assert.ok(
+          overrideState.overrides.some((o) => o.deviceId === BEDROOM_AC_ID),
+          'manual AC change should create an override cooldown',
+        );
+
+        let prevDayIndex = overrideState.energy.dayIndex;
+        let prevDailyKwh = overrideState.energy.dailyKwh;
+
+        for (let round = 0; round < 45; round++) {
+          const roll = rng();
+          if (roll < 0.15) {
+            const sceneId = SCENE_IDS[Math.floor(rng() * SCENE_IDS.length)]!;
+            const res = await fetch(`${baseUrl}/api/scenes/${sceneId}/apply`, {
+              method: 'POST',
+            });
+            assert.equal(res.status, 200);
+          } else if (roll < 0.25) {
+            const speed = SIM_SPEEDS[Math.floor(rng() * SIM_SPEEDS.length)]!;
+            await fetch(`${baseUrl}/api/sim`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ speed }),
+            });
+          } else if (roll < 0.4) {
+            const deviceId = rng() < 0.5 ? BEDROOM_AC_ID : LIVING_AC_ID;
+            await fetch(`${baseUrl}/api/devices/${deviceId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ on: rng() < 0.5 }),
+            });
+          }
+
+          const beforeTick = instance.store.getState();
+          const beforeAc = getAc(beforeTick);
+          const beforeTemp = getBedroom(beforeTick).roomTempC;
+          const hadOverride = beforeTick.overrides.some(
+            (o) =>
+              o.deviceId === BEDROOM_AC_ID &&
+              o.untilSimTimeMin > beforeTick.sim.simTimeMin + beforeTick.sim.speed,
+          );
+
+          const { state: afterTick } = instance.tick();
+          const afterAc = getAc(afterTick);
+
+          // Invariant: if manual override was active through this tick, Auto-Cool must not flip AC
+          if (hadOverride) {
+            assert.equal(
+              afterAc.on,
+              beforeAc.on,
+              `seed ${seed} round ${round}: override cooldown violated`,
+            );
+          } else if (
+            beforeTemp > AUTO_COOL_OFF_TEMP_C &&
+            beforeTemp < AUTO_COOL_ON_TEMP_C &&
+            getBedroom(afterTick).roomTempC > AUTO_COOL_OFF_TEMP_C &&
+            getBedroom(afterTick).roomTempC < AUTO_COOL_ON_TEMP_C
+          ) {
+            // Invariant: inside hysteresis deadband, Auto-Cool must never oscillate AC
+            assert.equal(
+              afterAc.on,
+              beforeAc.on,
+              `seed ${seed} round ${round}: Auto-Cool oscillated inside deadband`,
+            );
+          }
+
+          // Bounded activity log & telemetry rows
+          assert.ok(
+            afterTick.activityLog.length <= DEFAULT_ACTIVITY_LOG_MAX,
+            `activityLog exceeded cap: ${afterTick.activityLog.length}`,
+          );
+          for (const roomId of [BEDROOM_ROOM_ID, LIVING_ROOM_ID]) {
+            const count = instance.store.getTelemetryRowCount('default', roomId);
+            assert.ok(count <= maxSamples, `${roomId} telemetry ${count} > ${maxSamples}`);
+          }
+
+          // Energy invariants: finite, non-negative, monotonic within same simulated day
+          assert.ok(Number.isFinite(afterTick.energy.totalWatts));
+          assert.ok(afterTick.energy.totalWatts >= 0);
+          assert.ok(Number.isFinite(afterTick.energy.dailyKwh));
+          assert.ok(afterTick.energy.dailyKwh >= 0);
+          if (afterTick.energy.dayIndex === prevDayIndex) {
+            assert.ok(
+              afterTick.energy.dailyKwh >= prevDailyKwh,
+              `seed ${seed} round ${round}: dailyKwh decreased within same day`,
+            );
+          }
+          prevDayIndex = afterTick.energy.dayIndex;
+          prevDailyKwh = afterTick.energy.dailyKwh;
         }
       } finally {
         instance.close();

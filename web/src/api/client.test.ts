@@ -8,6 +8,8 @@ import {
   DEFAULT_SIM_START_MINUTES,
   HOME_SCHEMA_VERSION,
   computeOutdoorTempC,
+  createDefaultRules,
+  createInitialEnergyState,
   type AcDevice,
   type BlindDevice,
   type DimmableLightDevice,
@@ -41,45 +43,51 @@ function makeHomeState(overrides?: {
   revision?: number;
   updatedAt?: string;
 }): HomeState {
+  const rooms = [
+    {
+      id: BEDROOM_ROOM_ID,
+      name: 'Bedroom',
+      roomTempC: overrides?.roomTempC ?? 28,
+    },
+  ];
+  const devices: HomeState['devices'] = [
+    {
+      id: BEDROOM_LIGHT_ID,
+      roomId: BEDROOM_ROOM_ID,
+      type: 'light_dimmable',
+      label: 'Room Light',
+      on: overrides?.lightOn ?? false,
+      brightness: overrides?.lightBrightness ?? 100,
+    },
+    {
+      id: BEDROOM_AC_ID,
+      roomId: BEDROOM_ROOM_ID,
+      type: 'ac',
+      label: 'Air Conditioner',
+      on: overrides?.acOn ?? false,
+      targetTempC: overrides?.acTargetTempC ?? 24,
+    },
+    {
+      id: BEDROOM_BLIND_ID,
+      roomId: BEDROOM_ROOM_ID,
+      type: 'blind',
+      label: 'Window Blind',
+      state: overrides?.blindState ?? 'closed',
+    },
+  ];
   return {
     schemaVersion: HOME_SCHEMA_VERSION,
-    rooms: [
-      {
-        id: BEDROOM_ROOM_ID,
-        name: 'Bedroom',
-        roomTempC: overrides?.roomTempC ?? 28,
-      },
-    ],
-    devices: [
-      {
-        id: BEDROOM_LIGHT_ID,
-        roomId: BEDROOM_ROOM_ID,
-        type: 'light_dimmable',
-        label: 'Room Light',
-        on: overrides?.lightOn ?? false,
-        brightness: overrides?.lightBrightness ?? 100,
-      },
-      {
-        id: BEDROOM_AC_ID,
-        roomId: BEDROOM_ROOM_ID,
-        type: 'ac',
-        label: 'Air Conditioner',
-        on: overrides?.acOn ?? false,
-        targetTempC: overrides?.acTargetTempC ?? 24,
-      },
-      {
-        id: BEDROOM_BLIND_ID,
-        roomId: BEDROOM_ROOM_ID,
-        type: 'blind',
-        label: 'Window Blind',
-        state: overrides?.blindState ?? 'closed',
-      },
-    ],
+    rooms,
+    devices,
     sim: {
       simTimeMin: DEFAULT_SIM_START_MINUTES,
       speed: 1,
       outdoorTempC: computeOutdoorTempC(DEFAULT_SIM_START_MINUTES),
     },
+    rules: createDefaultRules(),
+    overrides: [],
+    activityLog: [],
+    energy: createInitialEnergyState(rooms, devices, DEFAULT_SIM_START_MINUTES),
     revision: overrides?.revision ?? 0,
     updatedAt: overrides?.updatedAt ?? '2026-12-24T00:00:00.000Z',
   };

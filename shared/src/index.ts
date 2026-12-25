@@ -16,6 +16,18 @@ export const SIM_SPEEDS = [1, 10, 60] as const;
 export type SimSpeed = (typeof SIM_SPEEDS)[number];
 
 export const DEFAULT_MAX_TELEMETRY_SAMPLES = 120;
+export const DEFAULT_ACTIVITY_LOG_MAX = 40;
+export const MANUAL_OVERRIDE_COOLDOWN_SIM_MIN = 30;
+
+export const LIGHT_MAX_WATTS = 12;
+export const AC_ACTIVE_WATTS = 1200;
+
+export const AUTO_COOL_ON_TEMP_C = 26.5;
+export const AUTO_COOL_OFF_TEMP_C = 23.5;
+export const SOLAR_BLIND_CLOSE_FACTOR = 0.7;
+export const SOLAR_BLIND_CLOSE_OUTDOOR_TEMP_C = 27.5;
+export const SOLAR_BLIND_OPEN_FACTOR = 0.35;
+export const SOLAR_BLIND_OPEN_OUTDOOR_TEMP_C = 25.5;
 
 export const BEDROOM_ROOM_ID = 'bedroom';
 export const BEDROOM_LIGHT_ID = 'bedroom-light';
@@ -136,11 +148,182 @@ export type Device =
 
 export type DeviceType = Device['type'];
 
+export const SCENE_IDS = ['sleep', 'away', 'home'] as const;
+export type SceneId = (typeof SCENE_IDS)[number];
+
+export interface SceneDeviceUpdate {
+  deviceId: string;
+  patch: DevicePatch;
+}
+
+export interface SceneDefinition {
+  id: SceneId;
+  name: string;
+  description: string;
+  updates: SceneDeviceUpdate[];
+}
+
+export const BUILT_IN_SCENES: readonly SceneDefinition[] = [
+  {
+    id: 'sleep',
+    name: 'Sleep',
+    description: 'Lights off, blinds closed, door closed, Bedroom AC at 22°C',
+    updates: [
+      { deviceId: BEDROOM_LIGHT_ID, patch: { on: false } },
+      { deviceId: LIVING_LIGHT_ID, patch: { on: false } },
+      { deviceId: BEDROOM_AC_ID, patch: { on: true, targetTempC: 22 } },
+      { deviceId: LIVING_AC_ID, patch: { on: false } },
+      { deviceId: BEDROOM_BLIND_ID, patch: { state: 'closed' } },
+      { deviceId: LIVING_BLIND_ID, patch: { state: 'closed' } },
+      { deviceId: CONNECTING_DOOR_ID, patch: { state: 'closed' } },
+    ],
+  },
+  {
+    id: 'away',
+    name: 'Away',
+    description: 'All lights and ACs off, blinds and door closed',
+    updates: [
+      { deviceId: BEDROOM_LIGHT_ID, patch: { on: false } },
+      { deviceId: LIVING_LIGHT_ID, patch: { on: false } },
+      { deviceId: BEDROOM_AC_ID, patch: { on: false } },
+      { deviceId: LIVING_AC_ID, patch: { on: false } },
+      { deviceId: BEDROOM_BLIND_ID, patch: { state: 'closed' } },
+      { deviceId: LIVING_BLIND_ID, patch: { state: 'closed' } },
+      { deviceId: CONNECTING_DOOR_ID, patch: { state: 'closed' } },
+    ],
+  },
+  {
+    id: 'home',
+    name: 'Home',
+    description: 'Lights on, blinds and door open, both ACs at 23°C',
+    updates: [
+      { deviceId: BEDROOM_LIGHT_ID, patch: { on: true, brightness: 75 } },
+      { deviceId: LIVING_LIGHT_ID, patch: { on: true, brightness: 100 } },
+      { deviceId: BEDROOM_AC_ID, patch: { on: true, targetTempC: 23 } },
+      { deviceId: LIVING_AC_ID, patch: { on: true, targetTempC: 23 } },
+      { deviceId: BEDROOM_BLIND_ID, patch: { state: 'open' } },
+      { deviceId: LIVING_BLIND_ID, patch: { state: 'open' } },
+      { deviceId: CONNECTING_DOOR_ID, patch: { state: 'open' } },
+    ],
+  },
+];
+
+export const RULE_IDS = ['auto-cool', 'solar-blind-guard'] as const;
+export type RuleId = (typeof RULE_IDS)[number];
+
+export interface AutomationRule {
+  id: RuleId;
+  name: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface RulePatch {
+  enabled: boolean;
+}
+
+export interface DeviceOverride {
+  deviceId: string;
+  ruleId: RuleId;
+  untilSimTimeMin: number;
+}
+
+export type ActivitySource = 'user' | 'scene' | 'automation';
+
+export interface ActivityLogEntry {
+  id: number;
+  simTimeMin: number;
+  source: ActivitySource;
+  summary: string;
+  ruleId?: RuleId;
+  sceneId?: SceneId;
+}
+
+export interface EnergyState {
+  totalWatts: number;
+  roomWatts: Record<string, number>;
+  dailyKwh: number;
+  roomDailyKwh: Record<string, number>;
+  dayIndex: number;
+}
+
+export function createDefaultRules(): AutomationRule[] {
+  return [
+    {
+      id: 'auto-cool',
+      name: 'Auto-Cool',
+      description: `Turns AC on at ≥${AUTO_COOL_ON_TEMP_C}°C and off at ≤${AUTO_COOL_OFF_TEMP_C}°C`,
+      enabled: false,
+    },
+    {
+      id: 'solar-blind-guard',
+      name: 'Solar Blind Guard',
+      description: `Closes blinds in peak heat (≥${SOLAR_BLIND_CLOSE_OUTDOOR_TEMP_C}°C) and reopens when cooler`,
+      enabled: false,
+    },
+  ];
+}
+
+export function computeDeviceWatts(device: Device): number {
+  if (device.type === 'light_dimmable') {
+    if (!device.on || device.brightness <= 0) return 0;
+    return Math.round(LIGHT_MAX_WATTS * (device.brightness / 100) * 10) / 10;
+  }
+  if (device.type === 'ac') {
+    return device.on ? AC_ACTIVE_WATTS : 0;
+  }
+  return 0;
+}
+
+export function computePowerSnapshot(
+  rooms: readonly RoomState[],
+  devices: readonly Device[],
+): { totalWatts: number; roomWatts: Record<string, number> } {
+  const roomWatts: Record<string, number> = {};
+  for (const room of rooms) {
+    roomWatts[room.id] = 0;
+  }
+  let totalWatts = 0;
+  for (const device of devices) {
+    const watts = computeDeviceWatts(device);
+    roomWatts[device.roomId] =
+      Math.round(((roomWatts[device.roomId] ?? 0) + watts) * 10) / 10;
+    totalWatts += watts;
+  }
+  return {
+    totalWatts: Math.round(totalWatts * 10) / 10,
+    roomWatts,
+  };
+}
+
+export function createInitialEnergyState(
+  rooms: readonly RoomState[],
+  devices: readonly Device[],
+  simTimeMin: number,
+): EnergyState {
+  const { totalWatts, roomWatts } = computePowerSnapshot(rooms, devices);
+  const roomDailyKwh: Record<string, number> = {};
+  for (const room of rooms) {
+    roomDailyKwh[room.id] = 0;
+  }
+  return {
+    totalWatts,
+    roomWatts,
+    dailyKwh: 0,
+    roomDailyKwh,
+    dayIndex: Math.floor(Math.max(0, simTimeMin) / MINUTES_PER_DAY),
+  };
+}
+
 export interface HomeState {
   schemaVersion: number;
   rooms: RoomState[];
   devices: Device[];
   sim: SimState;
+  rules: AutomationRule[];
+  overrides: DeviceOverride[];
+  activityLog: ActivityLogEntry[];
+  energy: EnergyState;
   revision: number;
   updatedAt: string;
 }

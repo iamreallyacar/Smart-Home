@@ -4,11 +4,15 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   AC_MAX_TEMP_C,
   AC_MIN_TEMP_C,
+  AUTO_COOL_OFF_TEMP_C,
+  AUTO_COOL_ON_TEMP_C,
   BEDROOM_AC_ID,
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  BUILT_IN_SCENES,
   CONNECTING_DOOR_ID,
+  DEFAULT_ACTIVITY_LOG_MAX,
   DEFAULT_AMBIENT_TEMP_C,
   DEFAULT_MAX_TELEMETRY_SAMPLES,
   DEFAULT_SIM_MINUTES_PER_TICK,
@@ -20,26 +24,41 @@ import {
   LIVING_BLIND_ID,
   LIVING_LIGHT_ID,
   LIVING_ROOM_ID,
+  MANUAL_OVERRIDE_COOLDOWN_SIM_MIN,
+  MINUTES_PER_DAY,
   ROOM_MAX_TEMP_C,
   ROOM_MIN_TEMP_C,
   SIM_SPEEDS,
+  SOLAR_BLIND_CLOSE_FACTOR,
+  SOLAR_BLIND_CLOSE_OUTDOOR_TEMP_C,
+  SOLAR_BLIND_OPEN_FACTOR,
+  SOLAR_BLIND_OPEN_OUTDOOR_TEMP_C,
   computeOutdoorTempC,
+  computePowerSnapshot,
   computeSolarFactor,
+  createDefaultRules,
+  createInitialEnergyState,
   type AcDevice,
   type AcPatch,
+  type ActivityLogEntry,
+  type AutomationRule,
   type BlindDevice,
   type BlindPatch,
   type BlindState,
   type Device,
+  type DeviceOverride,
   type DevicePatch,
   type DimmableLightDevice,
   type DimmableLightPatch,
   type DoorSensorDevice,
   type DoorSensorPatch,
   type DoorState,
+  type EnergyState,
   type HistoryResponse,
   type HomeState,
   type RoomState,
+  type RuleId,
+  type SceneId,
   type SimPatch,
   type SimSpeed,
   type SimState,
@@ -60,6 +79,10 @@ export interface PersistedHomeDocument {
     simTimeMin: number;
     speed: SimSpeed;
   };
+  rules?: AutomationRule[];
+  overrides?: DeviceOverride[];
+  activityLog?: ActivityLogEntry[];
+  energy?: EnergyState;
 }
 
 export const DEFAULT_TEMP_STEP_C = 0.5;
@@ -192,12 +215,94 @@ function cloneDevice(device: Device): Device {
   return { ...device };
 }
 
+function cloneEnergyState(energy: EnergyState): EnergyState {
+  return {
+    totalWatts: energy.totalWatts,
+    roomWatts: { ...energy.roomWatts },
+    dailyKwh: energy.dailyKwh,
+    roomDailyKwh: { ...energy.roomDailyKwh },
+    dayIndex: energy.dayIndex,
+  };
+}
+
+function roundToTenThousandth(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+function refreshPowerWatts(
+  current: EnergyState,
+  rooms: readonly RoomState[],
+  devices: readonly Device[],
+): EnergyState {
+  const { totalWatts, roomWatts } = computePowerSnapshot(rooms, devices);
+  return {
+    ...current,
+    totalWatts,
+    roomWatts,
+    roomDailyKwh: { ...current.roomDailyKwh },
+  };
+}
+
+function advanceEnergyState(
+  current: EnergyState,
+  rooms: readonly RoomState[],
+  devices: readonly Device[],
+  nextSimTimeMin: number,
+  deltaSimMinutes: number,
+): EnergyState {
+  const { totalWatts, roomWatts } = computePowerSnapshot(rooms, devices);
+  const nextDayIndex = Math.floor(Math.max(0, nextSimTimeMin) / MINUTES_PER_DAY);
+  const rolledOver = nextDayIndex > current.dayIndex;
+  const deltaHours = Math.max(0, deltaSimMinutes) / 60;
+
+  const roomDailyKwh: Record<string, number> = {};
+  let dailyKwh = 0;
+  for (const room of rooms) {
+    const base = rolledOver ? 0 : (current.roomDailyKwh[room.id] ?? 0);
+    const added = ((roomWatts[room.id] ?? 0) * deltaHours) / 1000;
+    const nextRoomKwh = roundToTenThousandth(base + added);
+    roomDailyKwh[room.id] = nextRoomKwh;
+    dailyKwh += nextRoomKwh;
+  }
+
+  return {
+    totalWatts,
+    roomWatts,
+    dailyKwh: roundToTenThousandth(dailyKwh),
+    roomDailyKwh,
+    dayIndex: nextDayIndex,
+  };
+}
+
+function appendActivityLog(
+  existing: readonly ActivityLogEntry[],
+  entry: Omit<ActivityLogEntry, 'id'>,
+  maxEntries: number = DEFAULT_ACTIVITY_LOG_MAX,
+): ActivityLogEntry[] {
+  const maxId = existing.reduce((acc, item) => Math.max(acc, item.id), 0);
+  const nextEntry: ActivityLogEntry = {
+    id: maxId + 1,
+    ...entry,
+  };
+  return [nextEntry, ...existing].slice(0, maxEntries);
+}
+
+function ruleIdForDevice(device: Device): RuleId | undefined {
+  if (device.type === 'ac') return 'auto-cool';
+  if (device.type === 'blind') return 'solar-blind-guard';
+  return undefined;
+}
+
 function cloneHomeState(state: HomeState): HomeState {
   return {
     ...state,
     rooms: state.rooms.map((room) => ({ ...room })),
     devices: state.devices.map(cloneDevice),
     sim: { ...state.sim },
+    rules: state.rules.map((rule) => ({ ...rule })),
+    overrides: state.overrides.map((override) => ({ ...override })),
+    activityLog: state.activityLog.map((entry) => ({ ...entry })),
+    energy: cloneEnergyState(state.energy),
   };
 }
 
@@ -214,6 +319,10 @@ function toPersistedDocument(state: HomeState): PersistedHomeDocument {
       simTimeMin: state.sim.simTimeMin,
       speed: state.sim.speed,
     },
+    rules: state.rules.map((rule) => ({ ...rule })),
+    overrides: state.overrides.map((override) => ({ ...override })),
+    activityLog: state.activityLog.slice(0, DEFAULT_ACTIVITY_LOG_MAX).map((entry) => ({ ...entry })),
+    energy: cloneEnergyState(state.energy),
   };
 }
 
@@ -261,11 +370,51 @@ function hydrateHomeState(
     }
   }
 
+  const defaultRules = createDefaultRules();
+  const persistedRuleEnabled = new Map<RuleId, boolean>();
+  if (Array.isArray(doc.rules)) {
+    for (const rule of doc.rules) {
+      if (rule && typeof rule.enabled === 'boolean') {
+        persistedRuleEnabled.set(rule.id, rule.enabled);
+      }
+    }
+  }
+  const rules: AutomationRule[] = defaultRules.map((rule) => ({
+    ...rule,
+    enabled: persistedRuleEnabled.get(rule.id) ?? rule.enabled,
+  }));
+
+  const overrides: DeviceOverride[] = Array.isArray(doc.overrides)
+    ? doc.overrides
+        .filter(
+          (o) =>
+            o &&
+            typeof o.deviceId === 'string' &&
+            typeof o.ruleId === 'string' &&
+            typeof o.untilSimTimeMin === 'number' &&
+            Number.isFinite(o.untilSimTimeMin) &&
+            o.untilSimTimeMin > simTimeMin,
+        )
+        .map((o) => ({ ...o }))
+    : [];
+
+  const activityLog: ActivityLogEntry[] = Array.isArray(doc.activityLog)
+    ? doc.activityLog.slice(0, DEFAULT_ACTIVITY_LOG_MAX).map((e) => ({ ...e }))
+    : [];
+
+  const energy = doc.energy
+    ? refreshPowerWatts(cloneEnergyState(doc.energy), rooms, devices)
+    : createInitialEnergyState(rooms, devices, simTimeMin);
+
   return {
     schemaVersion: HOME_SCHEMA_VERSION,
     rooms,
     devices,
     sim,
+    rules,
+    overrides,
+    activityLog,
+    energy,
     revision: 0,
     updatedAt: new Date(nowMs).toISOString(),
   };
@@ -595,6 +744,30 @@ export function stepRoomsTempCoupled(
   return result;
 }
 
+export type RuleValidationResult =
+  | { ok: true; enabled: boolean }
+  | { ok: false; error: string };
+
+export function validateRulePatch(body: unknown): RuleValidationResult {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const record = body as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0) {
+    return { ok: false, error: 'Request body must include "enabled".' };
+  }
+  for (const key of keys) {
+    if (key !== 'enabled') {
+      return { ok: false, error: `Unknown or read-only field: "${key}".` };
+    }
+  }
+  if (typeof record.enabled !== 'boolean') {
+    return { ok: false, error: '"enabled" must be a boolean.' };
+  }
+  return { ok: true, enabled: record.enabled };
+}
+
 export type UpdateDeviceResult =
   | { ok: true; state: HomeState }
   | { ok: false; status: 400 | 404; error: string };
@@ -602,6 +775,14 @@ export type UpdateDeviceResult =
 export type UpdateSimResult =
   | { ok: true; state: HomeState }
   | { ok: false; status: 400; error: string };
+
+export type ApplySceneResult =
+  | { ok: true; state: HomeState }
+  | { ok: false; status: 404; error: string };
+
+export type UpdateRuleResult =
+  | { ok: true; state: HomeState }
+  | { ok: false; status: 400 | 404; error: string };
 
 export type GetHistoryResult =
   | { ok: true; history: HistoryResponse }
@@ -1021,6 +1202,10 @@ export class HomeStateStore {
       rooms: entry.state.rooms.map((r) => ({ ...r })),
       devices: entry.state.devices.map(cloneDevice),
       sim: nextSim,
+      rules: entry.state.rules.map((r) => ({ ...r })),
+      overrides: entry.state.overrides.map((o) => ({ ...o })),
+      activityLog: entry.state.activityLog.map((e) => ({ ...e })),
+      energy: cloneEnergyState(entry.state.energy),
       revision: entry.state.revision + 1,
       updatedAt: new Date(nowMs).toISOString(),
     };
@@ -1062,17 +1247,212 @@ export class HomeStateStore {
       };
     }
 
+    const updatedDevice = applyPatchToDevice(currentDevice, validation.patch);
     const nextDevices = entry.state.devices.map((device, index) =>
-      index === deviceIndex
-        ? applyPatchToDevice(device, validation.patch)
-        : cloneDevice(device),
+      index === deviceIndex ? updatedDevice : cloneDevice(device),
+    );
+
+    const nextOverrides = entry.state.overrides
+      .filter((o) => o.untilSimTimeMin > entry.state.sim.simTimeMin)
+      .map((o) => ({ ...o }));
+    const governedRuleId = ruleIdForDevice(currentDevice);
+    if (governedRuleId) {
+      const ruleEnabled = entry.state.rules.some(
+        (r) => r.id === governedRuleId && r.enabled,
+      );
+      if (ruleEnabled) {
+        const filtered = nextOverrides.filter((o) => o.deviceId !== deviceId);
+        filtered.push({
+          deviceId,
+          ruleId: governedRuleId,
+          untilSimTimeMin:
+            entry.state.sim.simTimeMin + MANUAL_OVERRIDE_COOLDOWN_SIM_MIN,
+        });
+        nextOverrides.length = 0;
+        nextOverrides.push(...filtered);
+      }
+    }
+
+    const nextRooms = entry.state.rooms.map((room) => ({ ...room }));
+    const nextEnergy = refreshPowerWatts(
+      entry.state.energy,
+      nextRooms,
+      nextDevices,
     );
 
     const next: HomeState = {
       schemaVersion: HOME_SCHEMA_VERSION,
-      rooms: entry.state.rooms.map((room) => ({ ...room })),
+      rooms: nextRooms,
       devices: nextDevices,
       sim: { ...entry.state.sim },
+      rules: entry.state.rules.map((r) => ({ ...r })),
+      overrides: nextOverrides,
+      activityLog: entry.state.activityLog.map((e) => ({ ...e })),
+      energy: nextEnergy,
+      revision: entry.state.revision + 1,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    entry.state = next;
+    entry.lastSeenAt = nowMs;
+    this.checkpointSession(sessionId);
+    return { ok: true, state: cloneHomeState(next) };
+  }
+
+  applyScene(
+    sceneId: string,
+    sessionId: string = DEFAULT_SESSION_ID,
+  ): ApplySceneResult {
+    const scene = BUILT_IN_SCENES.find((s) => s.id === sceneId);
+    if (!scene) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Unknown scene: "${sceneId}".`,
+      };
+    }
+
+    const nowMs = Date.now();
+    const entry = this.ensureSession(sessionId, nowMs, false);
+    const updateMap = new Map(scene.updates.map((u) => [u.deviceId, u.patch]));
+
+    const nextDevices = entry.state.devices.map((device) => {
+      const patch = updateMap.get(device.id);
+      if (!patch) return cloneDevice(device);
+      return applyPatchToDevice(device, patch);
+    });
+
+    const nextOverrides = entry.state.overrides
+      .filter((o) => o.untilSimTimeMin > entry.state.sim.simTimeMin)
+      .map((o) => ({ ...o }));
+    for (const update of scene.updates) {
+      const device = nextDevices.find((d) => d.id === update.deviceId);
+      if (!device) continue;
+      const governedRuleId = ruleIdForDevice(device);
+      if (!governedRuleId) continue;
+      const ruleEnabled = entry.state.rules.some(
+        (r) => r.id === governedRuleId && r.enabled,
+      );
+      if (!ruleEnabled) continue;
+      const idx = nextOverrides.findIndex((o) => o.deviceId === device.id);
+      const overrideEntry: DeviceOverride = {
+        deviceId: device.id,
+        ruleId: governedRuleId,
+        untilSimTimeMin:
+          entry.state.sim.simTimeMin + MANUAL_OVERRIDE_COOLDOWN_SIM_MIN,
+      };
+      if (idx >= 0) {
+        nextOverrides[idx] = overrideEntry;
+      } else {
+        nextOverrides.push(overrideEntry);
+      }
+    }
+
+    const nextRooms = entry.state.rooms.map((room) => ({ ...room }));
+    const nextEnergy = refreshPowerWatts(
+      entry.state.energy,
+      nextRooms,
+      nextDevices,
+    );
+    const nextActivityLog = appendActivityLog(entry.state.activityLog, {
+      simTimeMin: entry.state.sim.simTimeMin,
+      source: 'scene',
+      sceneId: scene.id as SceneId,
+      summary: `Applied scene "${scene.name}" (${scene.description})`,
+    });
+
+    const next: HomeState = {
+      schemaVersion: HOME_SCHEMA_VERSION,
+      rooms: nextRooms,
+      devices: nextDevices,
+      sim: { ...entry.state.sim },
+      rules: entry.state.rules.map((r) => ({ ...r })),
+      overrides: nextOverrides,
+      activityLog: nextActivityLog,
+      energy: nextEnergy,
+      revision: entry.state.revision + 1,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    // Apply atomically inside a single SQLite transaction so restarts never see a partial scene
+    const persisted = toPersistedDocument(next);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.stmtUpdateSession.run(
+        HOME_SCHEMA_VERSION,
+        JSON.stringify(persisted),
+        nowMs,
+        sessionId,
+      );
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    entry.state = next;
+    entry.lastSeenAt = nowMs;
+    return { ok: true, state: cloneHomeState(next) };
+  }
+
+  updateRule(
+    ruleId: string,
+    body: unknown,
+    sessionId: string = DEFAULT_SESSION_ID,
+  ): UpdateRuleResult {
+    const nowMs = Date.now();
+    const entry = this.ensureSession(sessionId, nowMs, false);
+    const ruleIndex = entry.state.rules.findIndex((r) => r.id === ruleId);
+    if (ruleIndex === -1) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Unknown rule: "${ruleId}".`,
+      };
+    }
+
+    const validation = validateRulePatch(body);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: validation.error,
+      };
+    }
+
+    const targetRule = entry.state.rules[ruleIndex]!;
+    const nextRules = entry.state.rules.map((rule, index) =>
+      index === ruleIndex ? { ...rule, enabled: validation.enabled } : { ...rule },
+    );
+
+    const nextOverrides = validation.enabled
+      ? entry.state.overrides
+          .filter((o) => o.untilSimTimeMin > entry.state.sim.simTimeMin)
+          .map((o) => ({ ...o }))
+      : entry.state.overrides
+          .filter(
+            (o) =>
+              o.ruleId !== ruleId &&
+              o.untilSimTimeMin > entry.state.sim.simTimeMin,
+          )
+          .map((o) => ({ ...o }));
+
+    const nextActivityLog = appendActivityLog(entry.state.activityLog, {
+      simTimeMin: entry.state.sim.simTimeMin,
+      source: 'user',
+      ruleId: targetRule.id,
+      summary: `${validation.enabled ? 'Enabled' : 'Disabled'} automation rule "${targetRule.name}"`,
+    });
+
+    const next: HomeState = {
+      schemaVersion: HOME_SCHEMA_VERSION,
+      rooms: entry.state.rooms.map((r) => ({ ...r })),
+      devices: entry.state.devices.map(cloneDevice),
+      sim: { ...entry.state.sim },
+      rules: nextRules,
+      overrides: nextOverrides,
+      activityLog: nextActivityLog,
+      energy: cloneEnergyState(entry.state.energy),
       revision: entry.state.revision + 1,
       updatedAt: new Date(nowMs).toISOString(),
     };
@@ -1163,10 +1543,107 @@ export class HomeStateStore {
       outdoorTempC: nextOutdoorTempC,
     };
 
+    // Prune expired manual-override cooldowns
+    const nextOverrides = entry.state.overrides
+      .filter((o) => o.untilSimTimeMin > nextSimTimeMin)
+      .map((o) => ({ ...o }));
+    const activeOverrideDeviceIds = new Set(nextOverrides.map((o) => o.deviceId));
+
+    // Evaluate enabled built-in hysteresis automation rules
+    const autoCoolEnabled = entry.state.rules.some(
+      (r) => r.id === 'auto-cool' && r.enabled,
+    );
+    const solarGuardEnabled = entry.state.rules.some(
+      (r) => r.id === 'solar-blind-guard' && r.enabled,
+    );
+    const nextSolarFactor = computeSolarFactor(nextSimTimeMin);
+    const roomById = new Map(nextRooms.map((r) => [r.id, r]));
+
+    let nextActivityLog = entry.state.activityLog.map((e) => ({ ...e }));
+    const nextDevices = entry.state.devices.map((device) => {
+      if (
+        autoCoolEnabled &&
+        device.type === 'ac' &&
+        !activeOverrideDeviceIds.has(device.id)
+      ) {
+        const room = roomById.get(device.roomId);
+        if (room) {
+          if (!device.on && room.roomTempC >= AUTO_COOL_ON_TEMP_C) {
+            nextActivityLog = appendActivityLog(nextActivityLog, {
+              simTimeMin: nextSimTimeMin,
+              source: 'automation',
+              ruleId: 'auto-cool',
+              summary: `Auto-Cool turned ${device.label} ON (${room.name} reached ${room.roomTempC.toFixed(1)}°C ≥ ${AUTO_COOL_ON_TEMP_C}°C)`,
+            });
+            return { ...device, on: true };
+          }
+          if (device.on && room.roomTempC <= AUTO_COOL_OFF_TEMP_C) {
+            nextActivityLog = appendActivityLog(nextActivityLog, {
+              simTimeMin: nextSimTimeMin,
+              source: 'automation',
+              ruleId: 'auto-cool',
+              summary: `Auto-Cool turned ${device.label} OFF (${room.name} cooled to ${room.roomTempC.toFixed(1)}°C ≤ ${AUTO_COOL_OFF_TEMP_C}°C)`,
+            });
+            return { ...device, on: false };
+          }
+        }
+      }
+
+      if (
+        solarGuardEnabled &&
+        device.type === 'blind' &&
+        !activeOverrideDeviceIds.has(device.id)
+      ) {
+        const room = roomById.get(device.roomId);
+        const roomName = room?.name ?? device.roomId;
+        if (
+          device.state === 'open' &&
+          nextSolarFactor >= SOLAR_BLIND_CLOSE_FACTOR &&
+          nextOutdoorTempC >= SOLAR_BLIND_CLOSE_OUTDOOR_TEMP_C
+        ) {
+          nextActivityLog = appendActivityLog(nextActivityLog, {
+            simTimeMin: nextSimTimeMin,
+            source: 'automation',
+            ruleId: 'solar-blind-guard',
+            summary: `Solar Blind Guard closed ${device.label} in ${roomName} (outdoor ${nextOutdoorTempC.toFixed(1)}°C)`,
+          });
+          return { ...device, state: 'closed' as const };
+        }
+        if (
+          device.state === 'closed' &&
+          (nextSolarFactor <= SOLAR_BLIND_OPEN_FACTOR ||
+            nextOutdoorTempC <= SOLAR_BLIND_OPEN_OUTDOOR_TEMP_C)
+        ) {
+          nextActivityLog = appendActivityLog(nextActivityLog, {
+            simTimeMin: nextSimTimeMin,
+            source: 'automation',
+            ruleId: 'solar-blind-guard',
+            summary: `Solar Blind Guard opened ${device.label} in ${roomName} (outdoor ${nextOutdoorTempC.toFixed(1)}°C)`,
+          });
+          return { ...device, state: 'open' as const };
+        }
+      }
+
+      return cloneDevice(device);
+    });
+
+    const nextEnergy = advanceEnergyState(
+      entry.state.energy,
+      nextRooms,
+      nextDevices,
+      nextSimTimeMin,
+      deltaSimMinutes,
+    );
+
     entry.state = {
       ...entry.state,
       rooms: nextRooms,
+      devices: nextDevices,
       sim: nextSim,
+      rules: entry.state.rules.map((r) => ({ ...r })),
+      overrides: nextOverrides,
+      activityLog: nextActivityLog,
+      energy: nextEnergy,
       revision: entry.state.revision + 1,
       updatedAt: new Date(nowMs).toISOString(),
     };
