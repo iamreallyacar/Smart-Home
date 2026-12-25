@@ -1,32 +1,41 @@
 # Requirements
 
 ## Goal
-Give a resident or live-demo visitor a self-contained smart home web app for one bedroom—pairing a clean control panel (`/panel`) with an isolated, interactive Three.js 3D bedroom diorama (`/scene`), plus a side-by-side split view (`/`)—backed by Node.js and SQLite so toggling the room light, air conditioner, and blind updates persistent state, drives a simulated room thermostat, and reflects live across views and tabs.
+Give a resident or live-demo visitor a self-contained smart home web app—pairing a clean control panel (`/panel`) with an isolated, interactive Three.js 3D home diorama (`/scene`), plus a side-by-side split view (`/`)—backed by Node.js and SQLite. Starting from a single bedroom in v1/v1.5 and expanding in v2 to a two-room home (Bedroom + Living Room) with a simulated day/night clock, coupled thermal physics, telemetry history, atomic scenes, built-in hysteresis automations, and live energy tracking, all synced in real time per visitor session.
 
 ## Non-Goals
-- User authentication, accounts, roles, or login flows (anonymous per-visitor session cookies for isolated demo rooms are in scope for v1.5).
-- Additional rooms, additional appliances/sensors, or dynamic device creation/pairing/removal (deferred to v2.0).
-- Automations, schedules, scenes/presets, notifications, or historical temperature charts/telemetry (deferred to v2.0).
-- Dimmer controls for lights or continuous/percentage positioning for blinds (binary open/closed only).
+- User authentication, accounts, roles, or login flows (anonymous per-visitor session cookies for isolated demo rooms remain the isolation model).
+- Dynamic room/device creation, pairing, or removal (v2 uses a fixed two-room layout and fixed device set).
+- Custom user-authored rule/automation builders or trigger DSLs (v2 ships built-in toggleable hysteresis rules only).
+- Push notifications, external weather APIs, or real IoT hardware integrations.
+- Continuous/percentage positioning for blinds (binary `'open' | 'closed'` only).
 - Complex AC visual effects in 3D beyond a status LED.
 - Migrating code, schemas, or assets from the legacy SEM-2 repository.
 
 ## Domain Rules
-- **Devices (fixed v1/v1.5 set):**
-  - **Room Light:** `lightOn` (`boolean`).
-  - **Air Conditioner:** `acOn` (`boolean`), `acTargetTempC` (`number`, integer or half-degree within `16°C–30°C`).
-  - **Blind:** `blindState` (`'open' | 'closed'`).
-  - **Thermostat (Sensor):** `roomTempC` (`number`, read-only; never written directly by clients).
-- **Validation:** Invalid payloads (e.g., `acTargetTempC` outside `16–30`, invalid `blindState`, non-boolean toggles) are rejected with `400 Bad Request` and never silently coerced or persisted.
-- **Temperature simulation:**
-  - Each room session starts at ambient temperature (`28°C`) on fresh startup.
-  - When `acOn` is `true`, `roomTempC` steps gradually toward `acTargetTempC` on a fixed tick interval and settles at `acTargetTempC` without overshooting.
-  - When `acOn` is `false`, `roomTempC` drifts gradually back toward ambient (`28°C`) without overshooting.
-- **Persistence & session isolation (v1.5):**
-  - Appliance states (`lightOn`, `acOn`, `acTargetTempC`, `blindState`) are persisted in SQLite keyed by `session_id` (defaulting to `'default'` when no session cookie is present so direct API clients and v1 tests remain compatible) and restored across backend restarts.
-  - Browser visitors automatically receive an opaque `HttpOnly; SameSite=Lax` session cookie so their own `/`, `/panel`, and `/scene` tabs stay synced in isolation from other visitors; idle non-default sessions are pruned on a TTL.
-- **Live sync & resilience:** State changes and thermostat ticks are pushed in real time per session from the backend to all connected tabs via SSE without manual page reload; UI mutations apply optimistically with rollback on failure, and reconnecting tabs catch up cleanly via full-snapshot SSE init and monotonic `revision` guards.
-- **Module isolation:** Control panel code (`web/src/panel/`) and 3D diorama code (`web/src/scene/`) are strictly isolated (enforced by ESLint `no-restricted-imports` and `./xray`), sharing only types from `@smart-home/shared` and transport helpers from `web/src/api/`. The split-view landing page (`/`) composes both without coupling their internals.
+- **Rooms & Devices (v2 typed set):**
+  - Discriminated-union device types in `shared/src/index.ts`:
+    - **Dimmable Light (`light_dimmable`):** `on` (`boolean`), `brightness` (`number`, integer `0–100`).
+    - **Air Conditioner (`ac`):** `on` (`boolean`), `targetTempC` (`number`, integer or half-degree within `16°C–30°C`).
+    - **Blind (`blind`):** `state` (`'open' | 'closed'`).
+    - **Door Sensor (`door_sensor`):** `state` (`'open' | 'closed'`), connecting Bedroom and Living Room.
+  - **Thermostat (Sensor, per room):** `roomTempC` (`number`, read-only; never written directly by clients).
+- **Validation:** Invalid payloads (e.g., `targetTempC` outside `16–30`, `brightness` outside `0–100` or non-integer, invalid `'open' | 'closed'` state, unknown device/scene/rule IDs, invalid simulation speed) are rejected with `400 Bad Request` or `404 Not Found` and never silently coerced or persisted.
+- **Simulation clock, weather & coupled thermal model (v2):**
+  - Each session tracks a simulated clock, an outdoor diurnal temperature cycle, and a simulation speed (`1x`, `10x`, `60x`).
+  - Speed scales the simulated time delta per tick while keeping real-world SSE broadcasts capped at `1–2 Hz`.
+  - Room temperature evolves from coupled physics: AC cooling/heating toward `targetTempC` (with higher efficiency when blinds are closed), daytime solar heat gain from the outdoor cycle when blinds are open, ambient drift, and inter-room heat bleed when the connecting `door_sensor` is `'open'`.
+- **Scenes, built-in hysteresis automations & energy (v2):**
+  - Built-in quick scenes (`Sleep`, `Away`, `Home`) apply all target device updates inside a single SQLite transaction and emit one SSE revision so the 3D diorama transitions atomically without intermediate flickers.
+  - Built-in toggleable hysteresis rules use distinct on/off thresholds plus a manual-override cooldown whenever a user manually changes a governed device, surfacing an override badge and appending to a capped rolling activity log.
+  - Live wattage (`W`) and simulated daily energy (`kWh`) are computed deterministically from device states (including dimmer brightness and AC activity) and elapsed simulated time.
+- **Persistence, telemetry & session isolation:**
+  - SQLite runs in WAL mode with cached prepared statements and explicit `schema_migrations`.
+  - Per-session home state (rooms, devices, `roomTempC`, simulated clock, speed, active rules/overrides, activity log, and daily energy) is persisted as a versioned JSON document keyed by `session_id` (defaulting to `'default'` when no session cookie is present), checkpointed immediately on user mutations, on telemetry sample writes, periodically, and on graceful shutdown so restarts preserve active demos.
+  - Temperature history is stored in a `telemetry_samples` table keyed by `(session_id, room_id, sim_timestamp)` with strict per-session row retention caps pruned during `pruneIdleSessions`. Initial history loads once via `GET /api/history`; SSE ticks append only the latest point.
+  - Browser visitors automatically receive an opaque `HttpOnly; SameSite=Lax` session cookie (`smarthome_sid`) so their own `/`, `/panel`, and `/scene` tabs stay synced in isolation from other visitors; idle non-default sessions and their telemetry are pruned on a TTL.
+- **Live sync & resilience:** State changes and simulation ticks are pushed in real time per session via SSE (`GET /api/events`). `web/src/api/` provides a shared `HomeStateProvider` (and shared `activeRoomId`) so Split View (`/`) opens a single SSE stream and single optimistic mutation queue per tab, with automatic rollback on failure and monotonic `revision` guards on reconnect.
+- **Module isolation:** Control panel code (`web/src/panel/`) and 3D diorama code (`web/src/scene/`) are strictly isolated (enforced by ESLint `no-restricted-imports` and `./xray`), sharing only types from `@smart-home/shared` and transport/context helpers from `web/src/api/`. The split-view landing page (`/`) composes both without coupling their internals.
 
 ## v1
 
@@ -63,3 +72,28 @@ Give a resident or live-demo visitor a self-contained smart home web app for one
 - [x] Add a GitHub Actions workflow running `./verify` and a fast headless Playwright browser smoke test on push/PR, and display a passing CI badge in `README.md`.
 - [x] Upgrade `README.md` with a concise project description, architecture diagram, 2–3 plain-English design-decision notes (SSE vs. WebSockets, SQLite choice, `panel/` vs. `scene/` isolation), a short demo recording, and the live demo link.
 - [x] Deploy the live application to a public URL and verify isolated per-visitor sessions end-to-end.
+
+## v2 — Multi-Room Physics, Simulation Clock, Telemetry, Scenes & Automations
+
+### Slice 7 — Shared State Provider, SQLite Hardening & V2 Device API (Single-Room Foundation)
+- [ ] Lift `useHomeState()` into a shared `HomeStateProvider` in `web/src/api/` (including shared `activeRoomId` state synced with URL query state) so Split View (`/`) opens a single SSE stream and single optimistic mutation queue per tab while preserving strict `web/src/panel/` ↔ `web/src/scene/` isolation.
+- [ ] Upgrade SQLite storage in `server/src/store.ts` to enable `PRAGMA journal_mode = WAL`, cache prepared statements at startup, track schema versions in a `schema_migrations` table, and store per-session home state as a versioned JSON document (replacing the flat `appliance_state` table).
+- [ ] Define discriminated-union room/device types in `shared/src/index.ts` (`light_dimmable` with `on` + `brightness` `0–100`, `ac`, `blind`, `door_sensor`), replace `/api/state` cleanly with `GET /api/home` and `PATCH /api/devices/:id` with strict `400`/`404` validation, wire the Bedroom (including dimmer UI + 3D light intensity) to the new contract, and migrate existing server/session/SSE/chaos tests to V2.
+
+### Slice 8 — Simulation Clock, Coupled Thermal Physics, Day/Night 3D & Telemetry Chart
+- [ ] Add a per-session simulated clock, outdoor diurnal weather temperature cycle, and `1x` / `10x` / `60x` speed control (`PATCH /api/sim`) that scales simulated time per tick while capping real-world SSE broadcasts at `1–2 Hz`, checkpointing `roomTempC`, simulated clock, and speed to SQLite on mutations, telemetry writes, periodic intervals, and graceful shutdown so restarts preserve active demos.
+- [ ] Upgrade the thermal simulation so open blinds add daytime solar heat gain from the outdoor weather cycle and closed blinds improve AC cooling efficiency.
+- [ ] Tie Three.js directional sunlight, sky tint, and window light shafts in `web/src/scene/` to the simulation clock and blind state.
+- [ ] Persist bounded temperature history in a `telemetry_samples` table keyed by `(session_id, room_id, sim_timestamp)` with per-session retention caps pruned inside `pruneIdleSessions`, load the initial window once via `GET /api/history`, append only the latest point on each SSE tick, render a live temperature trend chart in `web/src/panel/`, and add deterministic-seed fuzz/chaos tests for clock scaling, thermal bounds, and bounded telemetry row counts.
+
+### Slice 9 — Multi-Room Living Room, Camera Tweening & Door-Sensor Heat Bleed
+- [ ] Add the Living Room (dimmable light, AC, blind, and room thermostat) plus a shared connecting `door_sensor` (`'open' | 'closed'`) between Bedroom and Living Room.
+- [ ] Couple Bedroom and Living Room temperatures in the thermal model so an open connecting door bleeds heat between rooms proportionally to their temperature difference.
+- [ ] Expand the 3D diorama in `web/src/scene/` to render both adjacent rooms and the clickable connecting door with smooth camera tweening driven by `activeRoomId`, and add room switching in `web/src/panel/` synced via `HomeStateProvider` without breaking `panel/` ↔ `scene/` isolation.
+- [ ] Cover multi-room device updates, door-coupled thermal invariants, and concurrent cross-room mutations with automated and deterministic chaos tests.
+
+### Slice 10 — Atomic Scenes, Built-In Hysteresis Rules, Activity Log & Live Energy Tracking
+- [ ] Add built-in quick scenes (`Sleep`, `Away`, `Home`) executed via `POST /api/scenes/:id/apply` inside a single SQLite transaction and broadcast as one SSE revision so the 3D diorama transitions every device together without intermediate flickers.
+- [ ] Add built-in toggleable hysteresis automation rules (e.g., Auto-Cool and Solar Blind Guard) toggled via `PATCH /api/rules/:id`, paired with a manual-override cooldown, visible override badge, and capped rolling activity log showing why devices changed on their own.
+- [ ] Add a deterministic live wattage (`W`) and simulated daily energy (`kWh`) estimator per device and room persisted with session state and surfaced in `web/src/panel/`.
+- [ ] Extend `chaos.test.ts` and `sseChaos.test.ts` to assert V2 invariants (zero rapid rule oscillation under hysteresis + override cooldown, atomic scene application, and bounded telemetry/activity-log counts), and update `README.md` with V2 architecture and feature notes.
