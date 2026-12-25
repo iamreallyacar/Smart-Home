@@ -62,4 +62,4 @@ Give a resident or live-demo visitor a self-contained smart home web app for one
 ### Slice 6 — CI, Browser Smoke Test, README & Live Deployment
 - [ ] Add a GitHub Actions workflow running `./verify` and a fast headless Playwright browser smoke test on push/PR, and display a passing CI badge in `README.md`.
 - [ ] Upgrade `README.md` with a concise project description, architecture diagram, 2–3 plain-English design-decision notes (SSE vs. WebSockets, SQLite choice, `panel/` vs. `scene/` isolation), a short demo recording, and the live demo link.
-- [ ] Deploy the live application to a public URL and verify isolated per-visitor sessions end-to-end.
+- [x] Deploy the live application to a public URL and verify isolated per-visitor sessions end-to-end.
