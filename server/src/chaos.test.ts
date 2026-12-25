@@ -13,9 +13,13 @@ import {
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
   DEFAULT_AMBIENT_TEMP_C,
+  ROOM_MAX_TEMP_C,
+  ROOM_MIN_TEMP_C,
+  SIM_SPEEDS,
   type AcDevice,
   type BlindDevice,
   type DimmableLightDevice,
+  type HistoryResponse,
   type HomeState,
 } from '@smart-home/shared';
 import { createApp } from './app.js';
@@ -74,6 +78,7 @@ describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates (V2
         dbPath,
         startSimulation: false,
         tempStepC: 0.5,
+        legacySimplePhysics: true,
       });
       const server = http.createServer(instance.app);
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -197,7 +202,140 @@ describe('Deterministic-seed fuzz/chaos test for timers & concurrent updates (V2
           assert.deepEqual(getLight(restored), getLight(finalLive));
           assert.deepEqual(getAc(restored), getAc(finalLive));
           assert.deepEqual(getBlind(restored), getBlind(finalLive));
-          assert.equal(getBedroom(restored).roomTempC, DEFAULT_AMBIENT_TEMP_C);
+          assert.equal(
+            getBedroom(restored).roomTempC,
+            getBedroom(finalLive).roomTempC,
+          );
+        } finally {
+          restarted.close();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+});
+
+describe('Slice 8 — Simulation clock scaling, coupled thermal physics & bounded telemetry chaos', () => {
+  it('preserves clock monotonicity, thermal bounds, and telemetry row caps across deterministic-seed chaos', async () => {
+    const seeds = [20261225, 7777];
+    const maxSamples = 25;
+
+    for (const seed of seeds) {
+      const rng = createRng(seed);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smart-home-s8-chaos-'));
+      const dbPath = path.join(dir, 's8-chaos.db');
+
+      const instance = createApp({
+        dbPath,
+        startSimulation: false,
+        maxTelemetrySamples: maxSamples,
+      });
+      const server = http.createServer(instance.app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      try {
+        let prevSimTimeMin = instance.store.getState().sim.simTimeMin;
+
+        for (let round = 0; round < 60; round++) {
+          const roll = rng();
+          if (roll < 0.25) {
+            const speed = SIM_SPEEDS[Math.floor(rng() * SIM_SPEEDS.length)]!;
+            const res = await fetch(`${baseUrl}/api/sim`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ speed }),
+            });
+            assert.equal(res.status, 200);
+          } else if (roll < 0.35) {
+            const res = await fetch(`${baseUrl}/api/sim`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ speed: 5 }),
+            });
+            assert.equal(res.status, 400);
+          } else if (roll < 0.65) {
+            const on = rng() < 0.5;
+            const halfSteps = Math.floor(rng() * ((AC_MAX_TEMP_C - AC_MIN_TEMP_C) * 2 + 1));
+            const targetTempC = AC_MIN_TEMP_C + halfSteps * 0.5;
+            await fetch(`${baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ on, targetTempC }),
+            });
+          } else {
+            const state = rng() < 0.5 ? 'open' : 'closed';
+            await fetch(`${baseUrl}/api/devices/${BEDROOM_BLIND_ID}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ state }),
+            });
+          }
+
+          const before = instance.store.getState();
+          const { changed, state: after } = instance.tick();
+          assert.equal(changed, true);
+
+          const expectedDelta = before.sim.speed;
+          assert.equal(
+            after.sim.simTimeMin,
+            prevSimTimeMin + expectedDelta,
+            `seed ${seed} round ${round}: simTimeMin must scale by speed`,
+          );
+          prevSimTimeMin = after.sim.simTimeMin;
+
+          const roomTempC = getBedroom(after).roomTempC;
+          assert.ok(Number.isFinite(roomTempC));
+          assert.ok(
+            roomTempC >= ROOM_MIN_TEMP_C && roomTempC <= ROOM_MAX_TEMP_C,
+            `seed ${seed} round ${round}: roomTempC ${roomTempC} out of bounds`,
+          );
+          assert.ok(Number.isFinite(after.sim.outdoorTempC));
+
+          // Verify strict bounded telemetry row count in SQLite
+          const count = instance.store.getTelemetryRowCount('default', BEDROOM_ROOM_ID);
+          assert.ok(
+            count <= maxSamples,
+            `seed ${seed} round ${round}: expected telemetry count ${count} <= ${maxSamples}`,
+          );
+        }
+
+        // Verify GET /api/history ordering & cap
+        const histRes = await fetch(`${baseUrl}/api/history?roomId=${BEDROOM_ROOM_ID}`);
+        assert.equal(histRes.status, 200);
+        const history = (await histRes.json()) as HistoryResponse;
+        assert.equal(history.roomId, BEDROOM_ROOM_ID);
+        assert.ok(history.samples.length > 0 && history.samples.length <= maxSamples);
+        for (let i = 1; i < history.samples.length; i++) {
+          assert.ok(
+            history.samples[i]!.simTimestamp > history.samples[i - 1]!.simTimestamp,
+            'history samples must be strictly increasing in simTimestamp',
+          );
+        }
+
+        // Verify unknown roomId returns 404
+        const badHist = await fetch(`${baseUrl}/api/history?roomId=unknown-room`);
+        assert.equal(badHist.status, 404);
+
+        // Save snapshot, restart server, verify roomTempC, simTimeMin, speed all preserved
+        const beforeRestart = instance.store.getState();
+        instance.close();
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        );
+
+        const restarted = createApp({
+          dbPath,
+          startSimulation: false,
+          maxTelemetrySamples: maxSamples,
+        });
+        try {
+          const restored = restarted.store.getState();
+          assert.equal(getBedroom(restored).roomTempC, getBedroom(beforeRestart).roomTempC);
+          assert.equal(restored.sim.simTimeMin, beforeRestart.sim.simTimeMin);
+          assert.equal(restored.sim.speed, beforeRestart.sim.speed);
         } finally {
           restarted.close();
         }

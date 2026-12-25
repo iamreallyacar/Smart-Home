@@ -9,9 +9,17 @@ import {
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
   DEFAULT_AMBIENT_TEMP_C,
+  DEFAULT_MAX_TELEMETRY_SAMPLES,
+  DEFAULT_SIM_MINUTES_PER_TICK,
+  DEFAULT_SIM_START_MINUTES,
   HOME_SCHEMA_VERSION,
   LIGHT_MAX_BRIGHTNESS,
   LIGHT_MIN_BRIGHTNESS,
+  ROOM_MAX_TEMP_C,
+  ROOM_MIN_TEMP_C,
+  SIM_SPEEDS,
+  computeOutdoorTempC,
+  computeSolarFactor,
   type AcDevice,
   type AcPatch,
   type BlindDevice,
@@ -23,17 +31,29 @@ import {
   type DimmableLightPatch,
   type DoorSensorDevice,
   type DoorSensorPatch,
+  type HistoryResponse,
   type HomeState,
   type RoomState,
+  type SimPatch,
+  type SimSpeed,
+  type SimState,
+  type TelemetrySample,
 } from '@smart-home/shared';
+
+export const TELEMETRY_MIGRATION_VERSION = 3;
 
 export interface PersistedHomeDocument {
   schemaVersion: number;
   rooms: Array<{
     id: string;
     name: string;
+    roomTempC?: number;
   }>;
   devices: Device[];
+  sim?: {
+    simTimeMin: number;
+    speed: SimSpeed;
+  };
 }
 
 export const DEFAULT_TEMP_STEP_C = 0.5;
@@ -41,13 +61,31 @@ export const DEFAULT_SESSION_ID = 'default';
 export const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_LIGHT_BRIGHTNESS = 100;
 
-export function createDefaultPersistedHome(): PersistedHomeDocument {
+function isValidSimSpeed(value: unknown): value is SimSpeed {
+  return (
+    typeof value === 'number' &&
+    (SIM_SPEEDS as readonly number[]).includes(value)
+  );
+}
+
+function clampRoomTemp(tempC: number): number {
+  return Math.min(ROOM_MAX_TEMP_C, Math.max(ROOM_MIN_TEMP_C, tempC));
+}
+
+function roundToTenth(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function createDefaultPersistedHome(
+  ambientTempC: number = DEFAULT_AMBIENT_TEMP_C,
+): PersistedHomeDocument {
   return {
     schemaVersion: HOME_SCHEMA_VERSION,
     rooms: [
       {
         id: BEDROOM_ROOM_ID,
         name: 'Bedroom',
+        roomTempC: ambientTempC,
       },
     ],
     devices: [
@@ -75,6 +113,10 @@ export function createDefaultPersistedHome(): PersistedHomeDocument {
         state: 'closed',
       },
     ],
+    sim: {
+      simTimeMin: DEFAULT_SIM_START_MINUTES,
+      speed: 1,
+    },
   };
 }
 
@@ -113,14 +155,23 @@ function cloneHomeState(state: HomeState): HomeState {
     ...state,
     rooms: state.rooms.map((room) => ({ ...room })),
     devices: state.devices.map(cloneDevice),
+    sim: { ...state.sim },
   };
 }
 
 function toPersistedDocument(state: HomeState): PersistedHomeDocument {
   return {
     schemaVersion: HOME_SCHEMA_VERSION,
-    rooms: state.rooms.map((room) => ({ id: room.id, name: room.name })),
+    rooms: state.rooms.map((room) => ({
+      id: room.id,
+      name: room.name,
+      roomTempC: room.roomTempC,
+    })),
     devices: state.devices.map(cloneDevice),
+    sim: {
+      simTimeMin: state.sim.simTimeMin,
+      speed: state.sim.speed,
+    },
   };
 }
 
@@ -129,15 +180,30 @@ function hydrateHomeState(
   ambientTempC: number,
   nowMs: number,
 ): HomeState {
+  const simTimeMin =
+    doc.sim && Number.isFinite(doc.sim.simTimeMin) && doc.sim.simTimeMin >= 0
+      ? Math.floor(doc.sim.simTimeMin)
+      : DEFAULT_SIM_START_MINUTES;
+  const speed: SimSpeed =
+    doc.sim && isValidSimSpeed(doc.sim.speed) ? doc.sim.speed : 1;
+  const sim: SimState = {
+    simTimeMin,
+    speed,
+    outdoorTempC: computeOutdoorTempC(simTimeMin),
+  };
   const rooms: RoomState[] = doc.rooms.map((room) => ({
     id: room.id,
     name: room.name,
-    roomTempC: ambientTempC,
+    roomTempC:
+      typeof room.roomTempC === 'number' && Number.isFinite(room.roomTempC)
+        ? roundToTenth(clampRoomTemp(room.roomTempC))
+        : ambientTempC,
   }));
   return {
     schemaVersion: HOME_SCHEMA_VERSION,
     rooms,
     devices: doc.devices.map(cloneDevice),
+    sim,
     revision: 0,
     updatedAt: new Date(nowMs).toISOString(),
   };
@@ -285,6 +351,33 @@ function applyPatchToDevice(device: Device, patch: DevicePatch): Device {
   } satisfies DoorSensorDevice;
 }
 
+export type SimValidationResult =
+  | { ok: true; patch: SimPatch }
+  | { ok: false; error: string };
+
+export function validateSimPatch(body: unknown): SimValidationResult {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const record = body as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0) {
+    return { ok: false, error: 'Request body must include at least one field to update.' };
+  }
+  for (const key of keys) {
+    if (key !== 'speed') {
+      return { ok: false, error: `Unknown or read-only field: "${key}".` };
+    }
+  }
+  if (!isValidSimSpeed(record.speed)) {
+    return {
+      ok: false,
+      error: `"speed" must be one of ${SIM_SPEEDS.join(', ')}.`,
+    };
+  }
+  return { ok: true, patch: { speed: record.speed } };
+}
+
 export function stepRoomTemp(
   currentTempC: number,
   acOn: boolean,
@@ -296,16 +389,76 @@ export function stepRoomTemp(
   if (currentTempC === target) {
     return currentTempC;
   }
-  const roundToTenth = (n: number) => Math.round(n * 10) / 10;
   if (currentTempC < target) {
     return Math.min(target, roundToTenth(currentTempC + stepC));
   }
   return Math.max(target, roundToTenth(currentTempC - stepC));
 }
 
+export interface CoupledThermalInput {
+  currentTempC: number;
+  acOn: boolean;
+  acTargetTempC: number;
+  blindState: BlindState;
+  simTimeMin: number;
+  deltaSimMinutes: number;
+}
+
+const DRIFT_RATE_PER_MIN = 0.03;
+const SOLAR_AMBIENT_OFFSET_C = 2.5;
+const AC_COOL_RATE_CLOSED_PER_MIN = 0.25;
+const AC_OPEN_BLIND_EFFICIENCY = 0.68;
+const AC_SOLAR_OPPOSITION_PER_MIN = 0.04;
+
+export function stepRoomTempCoupled(input: CoupledThermalInput): number {
+  const steps = Math.max(1, Math.ceil(input.deltaSimMinutes));
+  const dt = input.deltaSimMinutes / steps;
+  let temp = input.currentTempC;
+
+  for (let i = 0; i < steps; i++) {
+    const tMin = input.simTimeMin + i * dt;
+    const outdoorTempC = computeOutdoorTempC(tMin);
+    const solarFactor = computeSolarFactor(tMin);
+    const blindOpen = input.blindState === 'open';
+
+    if (input.acOn) {
+      const rate =
+        AC_COOL_RATE_CLOSED_PER_MIN * (blindOpen ? AC_OPEN_BLIND_EFFICIENCY : 1);
+      const maxDelta = rate * dt;
+      const diff = input.acTargetTempC - temp;
+      if (Math.abs(diff) <= maxDelta) {
+        temp = input.acTargetTempC;
+      } else {
+        temp += Math.sign(diff) * maxDelta;
+      }
+      if (blindOpen && solarFactor > 0) {
+        // Daytime solar gain pushes temperature upward against AC cooling
+        temp += AC_SOLAR_OPPOSITION_PER_MIN * solarFactor * dt;
+      }
+    } else {
+      const effectiveAmbient =
+        outdoorTempC + (blindOpen ? SOLAR_AMBIENT_OFFSET_C * solarFactor : 0);
+      const driftAlpha = 1 - Math.exp(-DRIFT_RATE_PER_MIN * dt);
+      temp += (effectiveAmbient - temp) * driftAlpha;
+    }
+
+    temp = clampRoomTemp(temp);
+  }
+
+  return roundToTenth(clampRoomTemp(temp));
+}
+
 export type UpdateDeviceResult =
   | { ok: true; state: HomeState }
   | { ok: false; status: 400 | 404; error: string };
+
+export type UpdateSimResult =
+  | { ok: true; state: HomeState }
+  | { ok: false; status: 400; error: string };
+
+export type GetHistoryResult =
+  | { ok: true; history: HistoryResponse }
+  | { ok: false; status: 404; error: string };
 
 export class HomeStateStore {
   private readonly db: DatabaseSync;
@@ -313,6 +466,9 @@ export class HomeStateStore {
   private readonly ambientTempC: number;
   private readonly tempStepC: number;
   private readonly sessionTtlMs: number;
+  private readonly simMinutesPerTick: number;
+  private readonly maxTelemetrySamples: number;
+  private readonly legacySimplePhysics: boolean;
 
   // Cached prepared statements initialized once after schema migration
   private readonly stmtSelectSession: StatementSync;
@@ -322,6 +478,11 @@ export class HomeStateStore {
   private readonly stmtHasSession: StatementSync;
   private readonly stmtSelectExpiredSessions: StatementSync;
   private readonly stmtDeleteSession: StatementSync;
+  private readonly stmtInsertTelemetry: StatementSync;
+  private readonly stmtSelectHistory: StatementSync;
+  private readonly stmtCapTelemetry: StatementSync;
+  private readonly stmtDeleteSessionTelemetry: StatementSync;
+  private readonly stmtSelectTelemetryRooms: StatementSync;
 
   constructor(
     dbPath: string,
@@ -329,11 +490,19 @@ export class HomeStateStore {
       ambientTempC?: number;
       tempStepC?: number;
       sessionTtlMs?: number;
+      simMinutesPerTick?: number;
+      maxTelemetrySamples?: number;
+      legacySimplePhysics?: boolean;
     },
   ) {
     this.ambientTempC = options?.ambientTempC ?? DEFAULT_AMBIENT_TEMP_C;
     this.tempStepC = options?.tempStepC ?? DEFAULT_TEMP_STEP_C;
     this.sessionTtlMs = options?.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
+    this.simMinutesPerTick =
+      options?.simMinutesPerTick ?? DEFAULT_SIM_MINUTES_PER_TICK;
+    this.maxTelemetrySamples =
+      options?.maxTelemetrySamples ?? DEFAULT_MAX_TELEMETRY_SAMPLES;
+    this.legacySimplePhysics = options?.legacySimplePhysics ?? false;
 
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -371,6 +540,38 @@ export class HomeStateStore {
     this.stmtDeleteSession = this.db.prepare(
       `DELETE FROM home_sessions WHERE session_id = ?`,
     );
+    this.stmtInsertTelemetry = this.db.prepare(
+      `INSERT OR REPLACE INTO telemetry_samples
+         (session_id, room_id, sim_timestamp, room_temp_c, outdoor_temp_c)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    this.stmtSelectHistory = this.db.prepare(
+      `SELECT room_id, sim_timestamp, room_temp_c, outdoor_temp_c
+       FROM (
+         SELECT room_id, sim_timestamp, room_temp_c, outdoor_temp_c
+         FROM telemetry_samples
+         WHERE session_id = ? AND room_id = ?
+         ORDER BY sim_timestamp DESC
+         LIMIT ?
+       )
+       ORDER BY sim_timestamp ASC`,
+    );
+    this.stmtCapTelemetry = this.db.prepare(
+      `DELETE FROM telemetry_samples
+       WHERE session_id = ? AND room_id = ? AND sim_timestamp NOT IN (
+         SELECT sim_timestamp
+         FROM telemetry_samples
+         WHERE session_id = ? AND room_id = ?
+         ORDER BY sim_timestamp DESC
+         LIMIT ?
+       )`,
+    );
+    this.stmtDeleteSessionTelemetry = this.db.prepare(
+      `DELETE FROM telemetry_samples WHERE session_id = ?`,
+    );
+    this.stmtSelectTelemetryRooms = this.db.prepare(
+      `SELECT DISTINCT session_id, room_id FROM telemetry_samples`,
+    );
 
     // Ensure default session is initialized immediately on startup
     this.ensureSession(DEFAULT_SESSION_ID);
@@ -392,96 +593,122 @@ export class HomeStateStore {
       ).map((row) => row.version),
     );
 
-    if (applied.has(HOME_SCHEMA_VERSION)) {
-      return;
-    }
-
     const now = Date.now();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS home_sessions (
-          session_id TEXT PRIMARY KEY,
-          schema_version INTEGER NOT NULL,
-          state_json TEXT NOT NULL,
-          last_seen_at INTEGER NOT NULL
-        );
-      `);
+    if (!applied.has(HOME_SCHEMA_VERSION)) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS home_sessions (
+            session_id TEXT PRIMARY KEY,
+            schema_version INTEGER NOT NULL,
+            state_json TEXT NOT NULL,
+            last_seen_at INTEGER NOT NULL
+          );
+        `);
 
-      const legacyCols = this.db
-        .prepare('PRAGMA table_info(appliance_state)')
-        .all() as Array<{ name: string }>;
+        const legacyCols = this.db
+          .prepare('PRAGMA table_info(appliance_state)')
+          .all() as Array<{ name: string }>;
 
-      if (legacyCols.length > 0) {
-        const hasSessionId = legacyCols.some((col) => col.name === 'session_id');
-        const insertMigrated = this.db.prepare(
-          `INSERT OR IGNORE INTO home_sessions (session_id, schema_version, state_json, last_seen_at)
-           VALUES (?, ?, ?, ?)`,
-        );
+        if (legacyCols.length > 0) {
+          const hasSessionId = legacyCols.some((col) => col.name === 'session_id');
+          const insertMigrated = this.db.prepare(
+            `INSERT OR IGNORE INTO home_sessions (session_id, schema_version, state_json, last_seen_at)
+             VALUES (?, ?, ?, ?)`,
+          );
 
-        if (hasSessionId) {
-          const legacyRows = this.db
-            .prepare(
-              `SELECT session_id, light_on, ac_on, ac_target_temp_c, blind_state, last_seen_at
-               FROM appliance_state`,
-            )
-            .all() as Array<{
-            session_id: string;
-            light_on: number;
-            ac_on: number;
-            ac_target_temp_c: number;
-            blind_state: BlindState;
-            last_seen_at: number;
-          }>;
+          if (hasSessionId) {
+            const legacyRows = this.db
+              .prepare(
+                `SELECT session_id, light_on, ac_on, ac_target_temp_c, blind_state, last_seen_at
+                 FROM appliance_state`,
+              )
+              .all() as Array<{
+              session_id: string;
+              light_on: number;
+              ac_on: number;
+              ac_target_temp_c: number;
+              blind_state: BlindState;
+              last_seen_at: number;
+            }>;
 
-          for (const row of legacyRows) {
-            const doc = fromLegacyRow(row);
-            insertMigrated.run(
-              row.session_id,
-              HOME_SCHEMA_VERSION,
-              JSON.stringify(doc),
-              row.last_seen_at,
-            );
+            for (const row of legacyRows) {
+              const doc = fromLegacyRow(row);
+              insertMigrated.run(
+                row.session_id,
+                HOME_SCHEMA_VERSION,
+                JSON.stringify(doc),
+                row.last_seen_at,
+              );
+            }
+          } else {
+            const legacyRow = this.db
+              .prepare(
+                'SELECT light_on, ac_on, ac_target_temp_c, blind_state FROM appliance_state WHERE id = 1',
+              )
+              .get() as
+              | {
+                  light_on: number;
+                  ac_on: number;
+                  ac_target_temp_c: number;
+                  blind_state: BlindState;
+                }
+              | undefined;
+
+            if (legacyRow) {
+              const doc = fromLegacyRow(legacyRow);
+              insertMigrated.run(
+                DEFAULT_SESSION_ID,
+                HOME_SCHEMA_VERSION,
+                JSON.stringify(doc),
+                now,
+              );
+            }
           }
-        } else {
-          const legacyRow = this.db
-            .prepare(
-              'SELECT light_on, ac_on, ac_target_temp_c, blind_state FROM appliance_state WHERE id = 1',
-            )
-            .get() as
-            | {
-                light_on: number;
-                ac_on: number;
-                ac_target_temp_c: number;
-                blind_state: BlindState;
-              }
-            | undefined;
 
-          if (legacyRow) {
-            const doc = fromLegacyRow(legacyRow);
-            insertMigrated.run(
-              DEFAULT_SESSION_ID,
-              HOME_SCHEMA_VERSION,
-              JSON.stringify(doc),
-              now,
-            );
-          }
+          this.db.exec('DROP TABLE appliance_state;');
         }
 
-        this.db.exec('DROP TABLE appliance_state;');
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+             VALUES (?, ?)`,
+          )
+          .run(HOME_SCHEMA_VERSION, now);
+
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
       }
+    }
 
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO schema_migrations (version, applied_at)
-           VALUES (?, ?)`,
-        )
-        .run(HOME_SCHEMA_VERSION, now);
+    if (!applied.has(TELEMETRY_MIGRATION_VERSION)) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS telemetry_samples (
+            session_id TEXT NOT NULL,
+            room_id TEXT NOT NULL,
+            sim_timestamp INTEGER NOT NULL,
+            room_temp_c REAL NOT NULL,
+            outdoor_temp_c REAL NOT NULL,
+            PRIMARY KEY (session_id, room_id, sim_timestamp)
+          );
+        `);
 
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+             VALUES (?, ?)`,
+          )
+          .run(TELEMETRY_MIGRATION_VERSION, now);
+
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
     }
   }
 
@@ -511,7 +738,7 @@ export class HomeStateStore {
         this.stmtTouchSession.run(nowMs, sessionId);
       }
     } else {
-      const doc = createDefaultPersistedHome();
+      const doc = createDefaultPersistedHome(this.ambientTempC);
       this.stmtInsertSession.run(
         sessionId,
         HOME_SCHEMA_VERSION,
@@ -519,11 +746,142 @@ export class HomeStateStore {
         nowMs,
       );
       state = hydrateHomeState(doc, this.ambientTempC, nowMs);
+      for (const room of state.rooms) {
+        this.recordTelemetrySample(
+          sessionId,
+          room.id,
+          state.sim.simTimeMin,
+          room.roomTempC,
+          state.sim.outdoorTempC,
+        );
+      }
     }
 
     const entry: SessionEntry = { state, lastSeenAt: nowMs };
     this.sessions.set(sessionId, entry);
     return entry;
+  }
+
+  private recordTelemetrySample(
+    sessionId: string,
+    roomId: string,
+    simTimestamp: number,
+    roomTempC: number,
+    outdoorTempC: number,
+  ): void {
+    this.stmtInsertTelemetry.run(
+      sessionId,
+      roomId,
+      simTimestamp,
+      roomTempC,
+      outdoorTempC,
+    );
+    this.stmtCapTelemetry.run(
+      sessionId,
+      roomId,
+      sessionId,
+      roomId,
+      this.maxTelemetrySamples,
+    );
+  }
+
+  checkpointSession(sessionId: string = DEFAULT_SESSION_ID): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    const persisted = toPersistedDocument(entry.state);
+    this.stmtUpdateSession.run(
+      HOME_SCHEMA_VERSION,
+      JSON.stringify(persisted),
+      entry.lastSeenAt,
+      sessionId,
+    );
+  }
+
+  checkpointAllSessions(): void {
+    for (const sessionId of this.sessions.keys()) {
+      this.checkpointSession(sessionId);
+    }
+  }
+
+  getHistory(
+    roomId: string = BEDROOM_ROOM_ID,
+    sessionId: string = DEFAULT_SESSION_ID,
+  ): GetHistoryResult {
+    const entry = this.ensureSession(sessionId, Date.now(), true);
+    if (!entry.state.rooms.some((r) => r.id === roomId)) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Unknown room: "${roomId}".`,
+      };
+    }
+
+    const rows = this.stmtSelectHistory.all(
+      sessionId,
+      roomId,
+      this.maxTelemetrySamples,
+    ) as Array<{
+      room_id: string;
+      sim_timestamp: number;
+      room_temp_c: number;
+      outdoor_temp_c: number;
+    }>;
+
+    const samples: TelemetrySample[] = rows.map((row) => ({
+      roomId: row.room_id,
+      simTimestamp: row.sim_timestamp,
+      roomTempC: row.room_temp_c,
+      outdoorTempC: row.outdoor_temp_c,
+    }));
+
+    return { ok: true, history: { roomId, samples } };
+  }
+
+  getTelemetryRowCount(sessionId: string, roomId?: string): number {
+    if (roomId !== undefined) {
+      const row = this.db
+        .prepare(
+          'SELECT COUNT(*) as count FROM telemetry_samples WHERE session_id = ? AND room_id = ?',
+        )
+        .get(sessionId, roomId) as { count: number };
+      return row.count;
+    }
+    const row = this.db
+      .prepare('SELECT COUNT(*) as count FROM telemetry_samples WHERE session_id = ?')
+      .get(sessionId) as { count: number };
+    return row.count;
+  }
+
+  updateSim(
+    body: unknown,
+    sessionId: string = DEFAULT_SESSION_ID,
+  ): UpdateSimResult {
+    const nowMs = Date.now();
+    const validation = validateSimPatch(body);
+    if (!validation.ok) {
+      return { ok: false, status: 400, error: validation.error };
+    }
+
+    const entry = this.ensureSession(sessionId, nowMs, false);
+    const nextSim: SimState = {
+      ...entry.state.sim,
+      ...(validation.patch.speed !== undefined
+        ? { speed: validation.patch.speed }
+        : {}),
+    };
+    const next: HomeState = {
+      ...entry.state,
+      rooms: entry.state.rooms.map((r) => ({ ...r })),
+      devices: entry.state.devices.map(cloneDevice),
+      sim: nextSim,
+      revision: entry.state.revision + 1,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    entry.state = next;
+    entry.lastSeenAt = nowMs;
+    this.checkpointSession(sessionId);
+    return { ok: true, state: cloneHomeState(next) };
   }
 
   getState(sessionId: string = DEFAULT_SESSION_ID): HomeState {
@@ -567,27 +925,22 @@ export class HomeStateStore {
       schemaVersion: HOME_SCHEMA_VERSION,
       rooms: entry.state.rooms.map((room) => ({ ...room })),
       devices: nextDevices,
+      sim: { ...entry.state.sim },
       revision: entry.state.revision + 1,
       updatedAt: new Date(nowMs).toISOString(),
     };
 
-    const persisted = toPersistedDocument(next);
-    this.stmtUpdateSession.run(
-      HOME_SCHEMA_VERSION,
-      JSON.stringify(persisted),
-      nowMs,
-      sessionId,
-    );
-
     entry.state = next;
     entry.lastSeenAt = nowMs;
+    this.checkpointSession(sessionId);
     return { ok: true, state: cloneHomeState(next) };
   }
 
   tickTemperature(
     sessionId: string = DEFAULT_SESSION_ID,
   ): { changed: boolean; state: HomeState } {
-    const entry = this.ensureSession(sessionId, Date.now(), false);
+    const nowMs = Date.now();
+    const entry = this.ensureSession(sessionId, nowMs, false);
     const bedroomIndex = entry.state.rooms.findIndex((r) => r.id === BEDROOM_ROOM_ID);
     if (bedroomIndex === -1) {
       return { changed: false, state: cloneHomeState(entry.state) };
@@ -597,27 +950,73 @@ export class HomeStateStore {
     const ac = entry.state.devices.find(
       (d): d is AcDevice => d.roomId === BEDROOM_ROOM_ID && d.type === 'ac',
     );
-    const nextTemp = stepRoomTemp(
-      bedroom.roomTempC,
-      ac?.on ?? false,
-      ac?.targetTempC ?? this.ambientTempC,
-      this.ambientTempC,
-      this.tempStepC,
+    const blind = entry.state.devices.find(
+      (d): d is BlindDevice => d.roomId === BEDROOM_ROOM_ID && d.type === 'blind',
     );
 
-    if (nextTemp === bedroom.roomTempC) {
-      return { changed: false, state: cloneHomeState(entry.state) };
+    if (this.legacySimplePhysics) {
+      const nextTemp = stepRoomTemp(
+        bedroom.roomTempC,
+        ac?.on ?? false,
+        ac?.targetTempC ?? this.ambientTempC,
+        this.ambientTempC,
+        this.tempStepC,
+      );
+      if (nextTemp === bedroom.roomTempC) {
+        return { changed: false, state: cloneHomeState(entry.state) };
+      }
+      const nextRooms = entry.state.rooms.map((room, index) =>
+        index === bedroomIndex ? { ...room, roomTempC: nextTemp } : { ...room },
+      );
+      entry.state = {
+        ...entry.state,
+        rooms: nextRooms,
+        revision: entry.state.revision + 1,
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+      return { changed: true, state: cloneHomeState(entry.state) };
     }
+
+    const deltaSimMinutes = entry.state.sim.speed * this.simMinutesPerTick;
+    const prevSimTimeMin = entry.state.sim.simTimeMin;
+    const nextSimTimeMin = prevSimTimeMin + deltaSimMinutes;
+    const nextOutdoorTempC = computeOutdoorTempC(nextSimTimeMin);
+    const nextTemp = stepRoomTempCoupled({
+      currentTempC: bedroom.roomTempC,
+      acOn: ac?.on ?? false,
+      acTargetTempC: ac?.targetTempC ?? this.ambientTempC,
+      blindState: blind?.state ?? 'closed',
+      simTimeMin: prevSimTimeMin,
+      deltaSimMinutes,
+    });
 
     const nextRooms = entry.state.rooms.map((room, index) =>
       index === bedroomIndex ? { ...room, roomTempC: nextTemp } : { ...room },
     );
+    const nextSim: SimState = {
+      simTimeMin: nextSimTimeMin,
+      speed: entry.state.sim.speed,
+      outdoorTempC: nextOutdoorTempC,
+    };
+
     entry.state = {
       ...entry.state,
       rooms: nextRooms,
+      sim: nextSim,
       revision: entry.state.revision + 1,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
     };
+
+    for (const room of entry.state.rooms) {
+      this.recordTelemetrySample(
+        sessionId,
+        room.id,
+        nextSimTimeMin,
+        room.roomTempC,
+        nextOutdoorTempC,
+      );
+    }
+    this.checkpointSession(sessionId);
 
     return { changed: true, state: cloneHomeState(entry.state) };
   }
@@ -680,20 +1079,35 @@ export class HomeStateStore {
       }
     }
 
-    if (prunedSet.size === 0) {
-      return [];
+    const pruned = Array.from(prunedSet);
+    if (pruned.length > 0) {
+      for (const sessionId of pruned) {
+        this.stmtDeleteSessionTelemetry.run(sessionId);
+        this.stmtDeleteSession.run(sessionId);
+        this.sessions.delete(sessionId);
+      }
     }
 
-    const pruned = Array.from(prunedSet);
-    for (const sessionId of pruned) {
-      this.stmtDeleteSession.run(sessionId);
-      this.sessions.delete(sessionId);
+    // Enforce per-session, per-room telemetry retention cap during prune sweeps
+    const roomsWithTelemetry = this.stmtSelectTelemetryRooms.all() as Array<{
+      session_id: string;
+      room_id: string;
+    }>;
+    for (const row of roomsWithTelemetry) {
+      this.stmtCapTelemetry.run(
+        row.session_id,
+        row.room_id,
+        row.session_id,
+        row.room_id,
+        this.maxTelemetrySamples,
+      );
     }
 
     return pruned;
   }
 
   close(): void {
+    this.checkpointAllSessions();
     this.db.close();
   }
 }

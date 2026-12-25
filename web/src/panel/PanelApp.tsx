@@ -5,38 +5,53 @@ import {
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
-  DEFAULT_AMBIENT_TEMP_C,
   LIGHT_MAX_BRIGHTNESS,
   LIGHT_MIN_BRIGHTNESS,
+  SIM_SPEEDS,
+  formatSimClock,
   type AcDevice,
   type BlindDevice,
   type DimmableLightDevice,
 } from '@smart-home/shared';
 import { useHomeState } from '../api/useHomeState';
+import { TelemetryChart } from './TelemetryChart';
 import './panel.css';
 
 export interface PanelAppProps {
   embedded?: boolean;
 }
 
-function describeThermostat(roomTempC: number, ac: AcDevice): string {
+function describeThermostat(
+  roomTempC: number,
+  ac: AcDevice,
+  blind: BlindDevice,
+  outdoorTempC: number,
+): string {
   if (ac.on) {
+    const efficiencyNote =
+      blind.state === 'closed' ? 'blinds closed (high efficiency)' : 'blinds open (solar load)';
     if (roomTempC > ac.targetTempC) {
-      return `Cooling toward ${ac.targetTempC.toFixed(1)}°C`;
+      return `Cooling toward ${ac.targetTempC.toFixed(1)}°C · ${efficiencyNote}`;
     }
     if (roomTempC < ac.targetTempC) {
-      return `Heating toward ${ac.targetTempC.toFixed(1)}°C`;
+      return `Heating toward ${ac.targetTempC.toFixed(1)}°C · ${efficiencyNote}`;
     }
-    return `Holding at ${ac.targetTempC.toFixed(1)}°C`;
+    return `Holding at ${ac.targetTempC.toFixed(1)}°C · ${efficiencyNote}`;
   }
-  if (roomTempC !== DEFAULT_AMBIENT_TEMP_C) {
-    return `AC off — drifting toward ${DEFAULT_AMBIENT_TEMP_C.toFixed(1)}°C ambient`;
-  }
-  return `AC off — at ${DEFAULT_AMBIENT_TEMP_C.toFixed(1)}°C ambient`;
+  const blindNote = blind.state === 'open' ? ' + solar gain' : '';
+  return `AC off — drifting toward ${outdoorTempC.toFixed(1)}°C outdoor${blindNote}`;
 }
 
 export function PanelApp({ embedded = false }: PanelAppProps = {}) {
-  const { state, connection, error, updateDevice, dismissError } = useHomeState();
+  const {
+    state,
+    history,
+    connection,
+    error,
+    updateDevice,
+    updateSim,
+    dismissError,
+  } = useHomeState();
 
   const bedroom = state?.rooms.find((r) => r.id === BEDROOM_ROOM_ID) ?? null;
   const light = state?.devices.find(
@@ -109,7 +124,31 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
           </p>
         </section>
       ) : (
-        <section className="device-grid" aria-label="Bedroom devices">
+        <div className="panel-sections">
+          {/* Simulation Clock & Speed */}
+          <section className="device-card sim-card" aria-label="Simulation clock">
+            <div className="sim-card__info">
+              <div className="sim-clock">{formatSimClock(state.sim.simTimeMin)}</div>
+              <p className="device-card__meta">
+                Outdoor cycle: {state.sim.outdoorTempC.toFixed(1)}°C
+              </p>
+            </div>
+            <div className="speed-group" role="group" aria-label="Simulation speed">
+              {SIM_SPEEDS.map((speed) => (
+                <button
+                  key={speed}
+                  type="button"
+                  className={`speed-btn ${state.sim.speed === speed ? 'speed-btn--active' : ''}`}
+                  aria-pressed={state.sim.speed === speed}
+                  onClick={() => void updateSim({ speed })}
+                >
+                  {speed}x
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <section className="device-grid" aria-label="Bedroom devices">
           {/* Room Light (Dimmable) */}
           <article className="device-card">
             <div className="device-card__top">
@@ -259,10 +298,30 @@ export function PanelApp({ embedded = false }: PanelAppProps = {}) {
               {bedroom.roomTempC.toFixed(1)}°C
             </div>
             <p className="thermostat-note">
-              {describeThermostat(bedroom.roomTempC, ac)}
+              {describeThermostat(
+                bedroom.roomTempC,
+                ac,
+                blind,
+                state.sim.outdoorTempC,
+              )}
             </p>
           </article>
-        </section>
+          </section>
+
+          {/* Temperature Telemetry Trend Chart */}
+          <section className="device-card" aria-label="Temperature trend">
+            <div className="device-card__top">
+              <div>
+                <h2 className="device-card__label">Temperature Trend</h2>
+                <p className="device-card__meta">
+                  Bounded history synced live over SSE
+                </p>
+              </div>
+              <span className="device-badge">Telemetry</span>
+            </div>
+            <TelemetryChart samples={history} />
+          </section>
+        </div>
       )}
     </main>
   );

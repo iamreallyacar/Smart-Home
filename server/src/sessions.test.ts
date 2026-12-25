@@ -304,7 +304,12 @@ describe('V2 Slice 7 — Isolated Visitor Sessions, Migrations & Production Serv
     const cookieB = `${SESSION_COOKIE_NAME}=${sidB}`;
 
     try {
-      const s1 = await startTestServer({ dbPath, startSimulation: false, tempStepC: 1 });
+      const s1 = await startTestServer({
+        dbPath,
+        startSimulation: false,
+        tempStepC: 1,
+        legacySimplePhysics: true,
+      });
       try {
         const sseDefault = await openSseReader(s1.baseUrl);
         const sseA = await openSseReader(s1.baseUrl, cookieA);
@@ -398,7 +403,8 @@ describe('V2 Slice 7 — Isolated Visitor Sessions, Migrations & Production Serv
         assert.equal(getLight(restoredA).brightness, 55);
         assert.equal(getAc(restoredA).on, true);
         assert.equal(getAc(restoredA).targetTempC, 20);
-        assert.equal(getBedroom(restoredA).roomTempC, DEFAULT_AMBIENT_TEMP_C);
+        // Checkpointed on graceful shutdown so restart preserves roomTempC
+        assert.equal(getBedroom(restoredA).roomTempC, 27);
 
         assert.equal(getBlind(restoredB).state, 'open');
         assert.equal(getLight(restoredB).on, false);
@@ -580,6 +586,7 @@ describe('V2 Slice 7 — Isolated Visitor Sessions, Migrations & Production Serv
         sessionTtlMs: 200,
         startSimulation: false,
         tempStepC: 0.5,
+        legacySimplePhysics: true,
       });
 
       const sseReaders = new Map<string, SseReader>();

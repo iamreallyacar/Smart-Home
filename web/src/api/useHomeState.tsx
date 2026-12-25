@@ -12,12 +12,17 @@ import {
   BEDROOM_ROOM_ID,
   type DevicePatch,
   type HomeState,
+  type SimPatch,
+  type TelemetrySample,
 } from '@smart-home/shared';
 import {
+  appendTelemetrySample,
   beginOptimisticMutation,
   createOptimisticHomeState,
+  fetchHistory,
   fetchHomeState,
   patchDeviceState,
+  patchSimState,
   projectHomeState,
   receiveServerState,
   reconcileServerSnapshot,
@@ -31,11 +36,13 @@ export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
 export interface HomeStateContextValue {
   state: HomeState | null;
+  history: TelemetrySample[];
   connection: ConnectionStatus;
   error: string | null;
   activeRoomId: string;
   setActiveRoomId: (roomId: string) => void;
   updateDevice: (deviceId: string, patch: DevicePatch) => Promise<void>;
+  updateSim: (patch: SimPatch) => Promise<void>;
   dismissError: () => void;
 }
 
@@ -68,11 +75,34 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
   const [connection, setConnection] = useState<ConnectionStatus>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [activeRoomId, setActiveRoomIdState] = useState<string>(readInitialRoomId);
+  const [historyByRoom, setHistoryByRoom] = useState<Record<string, TelemetrySample[]>>({});
 
   const activeRef = useRef(true);
   const needsResyncRef = useRef(false);
   const nextMutationIdRef = useRef(1);
   const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const loadedHistoryRoomsRef = useRef<Set<string>>(new Set());
+
+  const appendSamplesFromState = useCallback((nextState: HomeState) => {
+    setHistoryByRoom((prev) => {
+      let changed = false;
+      const next: Record<string, TelemetrySample[]> = { ...prev };
+      for (const room of nextState.rooms) {
+        const existing = prev[room.id] ?? [];
+        const updated = appendTelemetrySample(existing, {
+          roomId: room.id,
+          simTimestamp: nextState.sim.simTimeMin,
+          roomTempC: room.roomTempC,
+          outdoorTempC: nextState.sim.outdoorTempC,
+        });
+        if (updated !== existing) {
+          next[room.id] = updated;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
 
   const setActiveRoomId = useCallback((roomId: string) => {
     setActiveRoomIdState(roomId);
@@ -126,6 +156,7 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
             ? reconcileServerSnapshot(prev, nextState)
             : receiveServerState(prev, nextState),
         );
+        appendSamplesFromState(nextState);
         setConnection('connected');
       },
       onError: () => {
@@ -141,7 +172,33 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
       activeRef.current = false;
       unsubscribe();
     };
-  }, []);
+  }, [appendSamplesFromState]);
+
+  useEffect(() => {
+    if (loadedHistoryRoomsRef.current.has(activeRoomId)) return;
+    loadedHistoryRoomsRef.current.add(activeRoomId);
+
+    fetchHistory(activeRoomId)
+      .then((res) => {
+        if (!activeRef.current) return;
+        setHistoryByRoom((prev) => {
+          const existing = prev[res.roomId] ?? [];
+          if (existing.length === 0) {
+            return { ...prev, [res.roomId]: res.samples };
+          }
+          // Merge any samples received over SSE while history was loading
+          let merged = res.samples;
+          for (const sample of existing) {
+            merged = appendTelemetrySample(merged, sample);
+          }
+          return { ...prev, [res.roomId]: merged };
+        });
+      })
+      .catch(() => {
+        // Allow retry if initial fetch failed before backend came online
+        loadedHistoryRoomsRef.current.delete(activeRoomId);
+      });
+  }, [activeRoomId]);
 
   const updateDevice = useCallback((deviceId: string, patch: DevicePatch) => {
     const mutationId = nextMutationIdRef.current++;
@@ -176,11 +233,42 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
     return run;
   }, []);
 
+  const updateSim = useCallback((patch: SimPatch) => {
+    setError(null);
+    const run = patchQueueRef.current.then(async () => {
+      try {
+        const updated = await patchSimState(patch);
+        if (!activeRef.current) return;
+        const shouldReconcile = needsResyncRef.current;
+        needsResyncRef.current = false;
+        setStore((prev) =>
+          shouldReconcile
+            ? reconcileServerSnapshot(prev, updated)
+            : receiveServerState(prev, updated),
+        );
+      } catch (err: unknown) {
+        if (!activeRef.current) return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to update simulation settings.',
+        );
+      }
+    });
+
+    patchQueueRef.current = run;
+    return run;
+  }, []);
+
   const dismissError = useCallback(() => {
     setError(null);
   }, []);
 
   const projectedState = useMemo(() => projectHomeState(store), [store]);
+  const history = useMemo(
+    () => historyByRoom[activeRoomId] ?? [],
+    [historyByRoom, activeRoomId],
+  );
 
   useEffect(() => {
     if (!projectedState || projectedState.rooms.length === 0) return;
@@ -194,20 +282,24 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
   const value = useMemo<HomeStateContextValue>(
     () => ({
       state: projectedState,
+      history,
       connection,
       error,
       activeRoomId,
       setActiveRoomId,
       updateDevice,
+      updateSim,
       dismissError,
     }),
     [
       projectedState,
+      history,
       connection,
       error,
       activeRoomId,
       setActiveRoomId,
       updateDevice,
+      updateSim,
       dismissError,
     ],
   );

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import type { HomeState } from '@smart-home/shared';
+import { BEDROOM_ROOM_ID, type HomeState } from '@smart-home/shared';
 import {
   DEFAULT_SESSION_ID,
   DEFAULT_SESSION_TTL_MS,
@@ -18,8 +18,12 @@ export interface CreateAppOptions {
   tickIntervalMs?: number;
   keepAliveIntervalMs?: number;
   pruneIntervalMs?: number;
+  checkpointIntervalMs?: number;
   sessionTtlMs?: number;
   tempStepC?: number;
+  simMinutesPerTick?: number;
+  maxTelemetrySamples?: number;
+  legacySimplePhysics?: boolean;
   startSimulation?: boolean;
   staticDir?: string;
 }
@@ -117,8 +121,9 @@ function parsePositiveIntEnv(name: string): number | undefined {
 
 export function createApp(options: CreateAppOptions = {}): ServerInstance {
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? DEFAULT_DB_PATH;
-  const tickIntervalMs = options.tickIntervalMs ?? 2000;
+  const tickIntervalMs = options.tickIntervalMs ?? 1000;
   const keepAliveIntervalMs = options.keepAliveIntervalMs ?? 25000;
+  const checkpointIntervalMs = options.checkpointIntervalMs ?? 15_000;
   const sessionTtlMs =
     options.sessionTtlMs ??
     parsePositiveIntEnv('SESSION_TTL_MS') ??
@@ -132,7 +137,19 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     process.env.STATIC_DIR ??
     (process.env.NODE_ENV === 'production' ? DEFAULT_STATIC_DIR : undefined);
 
-  const store = new HomeStateStore(dbPath, { tempStepC, sessionTtlMs });
+  const store = new HomeStateStore(dbPath, {
+    tempStepC,
+    sessionTtlMs,
+    ...(options.simMinutesPerTick !== undefined
+      ? { simMinutesPerTick: options.simMinutesPerTick }
+      : {}),
+    ...(options.maxTelemetrySamples !== undefined
+      ? { maxTelemetrySamples: options.maxTelemetrySamples }
+      : {}),
+    ...(options.legacySimplePhysics !== undefined
+      ? { legacySimplePhysics: options.legacySimplePhysics }
+      : {}),
+  });
   const sseClientsBySession = new Map<string, Set<Response>>();
 
   const addSseClient = (sessionId: string, client: Response) => {
@@ -285,6 +302,39 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     res.json(result.state);
   });
 
+  app.patch('/api/sim', (req, res) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
+      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+      return;
+    }
+
+    const sessionId = resolveApiSessionId(req);
+    const result = store.updateSim(req.body, sessionId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    broadcast(result.state, sessionId);
+    res.json(result.state);
+  });
+
+  app.get('/api/history', (req, res) => {
+    const sessionId = resolveApiSessionId(req);
+    const rawRoomId = req.query.roomId;
+    const roomId =
+      typeof rawRoomId === 'string' && rawRoomId.length > 0
+        ? rawRoomId
+        : BEDROOM_ROOM_ID;
+    const result = store.getHistory(roomId, sessionId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result.history);
+  });
+
   app.get('/api/events', (req, res) => {
     const sessionId = resolveApiSessionId(req);
     res.setHeader('Content-Type', 'text/event-stream');
@@ -349,6 +399,7 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   let simTimer: NodeJS.Timeout | undefined;
   let keepAliveTimer: NodeJS.Timeout | undefined;
   let pruneTimer: NodeJS.Timeout | undefined;
+  let checkpointTimer: NodeJS.Timeout | undefined;
 
   if (startSimulation) {
     simTimer = setInterval(() => tick(), tickIntervalMs);
@@ -362,6 +413,9 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     pruneTimer = setInterval(() => {
       pruneIdleSessions();
     }, pruneIntervalMs);
+    checkpointTimer = setInterval(() => {
+      store.checkpointAllSessions();
+    }, checkpointIntervalMs);
   }
 
   const close = () => {
@@ -369,6 +423,7 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     if (simTimer) clearInterval(simTimer);
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     if (pruneTimer) clearInterval(pruneTimer);
+    if (checkpointTimer) clearInterval(checkpointTimer);
     for (const clients of sseClientsBySession.values()) {
       for (const client of clients) {
         client.end();

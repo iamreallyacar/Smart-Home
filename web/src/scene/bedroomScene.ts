@@ -1,11 +1,17 @@
 import * as THREE from 'three';
-import type { BlindState } from '@smart-home/shared';
+import {
+  DEFAULT_SIM_START_MINUTES,
+  computeSolarFactor,
+  getSimHourOfDay,
+  type BlindState,
+} from '@smart-home/shared';
 
 export interface BedroomSceneState {
   lightOn: boolean;
   lightBrightness: number;
   acOn: boolean;
   blindState: BlindState;
+  simTimeMin?: number;
 }
 
 export type InteractiveDevice = 'light' | 'ac' | 'blind';
@@ -17,6 +23,10 @@ export interface BedroomVisualReadout {
   acLedEmissiveIntensity: number;
   acLedColorHex: number;
   blindCoverageFraction: number;
+  sunLightIntensity: number;
+  sunColorHex: number;
+  windowSkyColorHex: number;
+  lightShaftOpacity: number;
 }
 
 export interface BedroomDiorama {
@@ -322,6 +332,79 @@ export function buildBedroomDiorama(): BedroomDiorama {
     { castShadow: false },
   );
 
+  // Subtle translucent sunlight shaft entering through the window when open during daytime
+  const lightShaftMaterial = new THREE.MeshBasicMaterial({
+    color: '#ffe8a8',
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  });
+  const lightShaftGroup = new THREE.Group();
+  lightShaftGroup.name = 'window-light-shaft';
+
+  const shaftWindowZ = -ROOM_DEPTH / 2 + 0.08;
+  const shaftFloorY = 0.025;
+  const raySlopeX = 0.16;
+  const raySlopeZ = 1.05;
+
+  const projectToFloor = (x: number, y: number): [number, number, number] => {
+    const dropY = y - shaftFloorY;
+    return [x + dropY * raySlopeX, shaftFloorY, shaftWindowZ + dropY * raySlopeZ];
+  };
+
+  // Exact 4 window corners -> exact 4 matching corners on the floor
+  const wBL: [number, number, number] = [WINDOW_MIN_X, WINDOW_MIN_Y, shaftWindowZ];
+  const wBR: [number, number, number] = [WINDOW_MAX_X, WINDOW_MIN_Y, shaftWindowZ];
+  const wTR: [number, number, number] = [WINDOW_MAX_X, WINDOW_MAX_Y, shaftWindowZ];
+  const wTL: [number, number, number] = [WINDOW_MIN_X, WINDOW_MAX_Y, shaftWindowZ];
+
+  const fBL = projectToFloor(WINDOW_MIN_X, WINDOW_MIN_Y);
+  const fBR = projectToFloor(WINDOW_MAX_X, WINDOW_MIN_Y);
+  const fTR = projectToFloor(WINDOW_MAX_X, WINDOW_MAX_Y);
+  const fTL = projectToFloor(WINDOW_MIN_X, WINDOW_MAX_Y);
+
+  const pushQuad = (
+    target: number[],
+    a: [number, number, number],
+    b: [number, number, number],
+    c: [number, number, number],
+    d: [number, number, number],
+  ) => {
+    target.push(...a, ...b, ...c, ...a, ...c, ...d);
+  };
+
+  const beamPositions: number[] = [];
+  pushQuad(beamPositions, wTL, wTR, fTR, fTL); // top face of sunbeam
+  pushQuad(beamPositions, wBL, wBR, fBR, fBL); // bottom face of sunbeam
+  pushQuad(beamPositions, wBL, wTL, fTL, fBL); // left side of sunbeam
+  pushQuad(beamPositions, wBR, wTR, fTR, fBR); // right side of sunbeam
+
+  const beamGeometry = new THREE.BufferGeometry();
+  beamGeometry.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(beamPositions, 3),
+  );
+  beamGeometry.computeVertexNormals();
+  const beamMesh = new THREE.Mesh(beamGeometry, lightShaftMaterial);
+  beamMesh.name = 'window-light-beam';
+  lightShaftGroup.add(beamMesh);
+
+  const floorPatchPositions: number[] = [];
+  pushQuad(floorPatchPositions, fBL, fBR, fTR, fTL);
+  const floorPatchGeometry = new THREE.BufferGeometry();
+  floorPatchGeometry.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(floorPatchPositions, 3),
+  );
+  floorPatchGeometry.computeVertexNormals();
+  const floorPatchMesh = new THREE.Mesh(floorPatchGeometry, lightShaftMaterial);
+  floorPatchMesh.name = 'window-light-patch';
+  lightShaftGroup.add(floorPatchMesh);
+
+  windowGroup.add(lightShaftGroup);
+
   // --- Bed ---
   const bedGroup = new THREE.Group();
   bedGroup.name = 'bed';
@@ -567,6 +650,7 @@ export function buildBedroomDiorama(): BedroomDiorama {
     lightBrightness: 100,
     acOn: false,
     blindState: 'closed',
+    simTimeMin: DEFAULT_SIM_START_MINUTES,
   };
 
   const ambientOnColor = new THREE.Color('#ffe8c7');
@@ -575,6 +659,64 @@ export function buildBedroomDiorama(): BedroomDiorama {
   const bulbOffColor = new THREE.Color('#cbd5e1');
   const acLedOnColor = new THREE.Color(AC_LED_GREEN);
   const acLedOffColor = new THREE.Color(AC_LED_OFF_COLOR);
+
+  const bgNightColor = new THREE.Color('#090f1d');
+  const bgDawnColor = new THREE.Color('#273552');
+  const bgDayColor = new THREE.Color('#1f3b5c');
+  const skyNightColor = new THREE.Color('#172554');
+  const skyDawnColor = new THREE.Color('#f59e0b');
+  const skyDayColor = new THREE.Color('#9bd7ef');
+  const sunNightColor = new THREE.Color('#64748b');
+  const sunDawnColor = new THREE.Color('#fdba74');
+  const sunDayColor = new THREE.Color('#fff7ed');
+
+  const computeDaylightTargets = (state: BedroomSceneState) => {
+    const simTimeMin = state.simTimeMin ?? DEFAULT_SIM_START_MINUTES;
+    const hour = getSimHourOfDay(simTimeMin);
+    const solar = computeSolarFactor(simTimeMin);
+    const dawnFactor = Math.max(0, 1 - Math.abs(solar - 0.35) / 0.35) * (solar > 0 ? 1 : 0);
+
+    const sunColor = sunNightColor.clone();
+    if (solar > 0) {
+      sunColor.lerp(sunDawnColor, Math.min(1, solar * 1.4));
+      sunColor.lerp(sunDayColor, Math.min(1, Math.max(0, (solar - 0.25) / 0.75)));
+    }
+
+    const skyColor = skyNightColor.clone();
+    if (solar > 0) {
+      skyColor.lerp(skyDawnColor, dawnFactor * 0.85);
+      skyColor.lerp(skyDayColor, Math.min(1, solar * 1.15));
+    }
+
+    const bgColor = bgNightColor.clone();
+    if (solar > 0) {
+      bgColor.lerp(bgDawnColor, Math.min(1, solar * 1.2));
+      bgColor.lerp(bgDayColor, Math.max(0, (solar - 0.3) / 0.7));
+    }
+
+    const blindOpen = state.blindState === 'open';
+    const sunIntensity =
+      0.12 + solar * (blindOpen ? 1.55 : 0.48);
+    const skyEmissiveIntensity = 0.08 + solar * 0.72;
+    const shaftOpacity = blindOpen ? solar * 0.22 : 0;
+
+    // Arc sunlight direction from east (06:00) through high south-behind-window (12:00) to west (18:00)
+    const dayProgress = Math.min(1, Math.max(0, (hour - 6) / 12));
+    const sunX = solar > 0 ? THREE.MathUtils.lerp(-4.5, 1.8, dayProgress) : -2.2;
+    const sunY = solar > 0 ? 1.6 + solar * 4.4 : 2.8;
+
+    return {
+      solar,
+      sunColor,
+      skyColor,
+      bgColor,
+      sunIntensity,
+      skyEmissiveIntensity,
+      shaftOpacity,
+      sunX,
+      sunY,
+    };
+  };
 
   const getLightLevel = (state: BedroomSceneState): number => {
     if (!state.lightOn) return 0;
@@ -591,10 +733,12 @@ export function buildBedroomDiorama(): BedroomDiorama {
   const applyState = (state: BedroomSceneState): void => {
     targetState = { ...state };
     const lightLevel = getLightLevel(state);
+    const daylight = computeDaylightTargets(state);
+
     ceilingLight.intensity = LIGHT_ON_POINT_INTENSITY * lightLevel;
     ambientLight.intensity = THREE.MathUtils.lerp(
-      LIGHT_OFF_AMBIENT_INTENSITY,
-      LIGHT_ON_AMBIENT_INTENSITY,
+      LIGHT_OFF_AMBIENT_INTENSITY + daylight.solar * 0.18,
+      LIGHT_ON_AMBIENT_INTENSITY + daylight.solar * 0.1,
       lightLevel,
     );
     ambientLight.color
@@ -613,6 +757,22 @@ export function buildBedroomDiorama(): BedroomDiorama {
       ? AC_LED_ON_INTENSITY
       : AC_LED_OFF_INTENSITY;
 
+    windowLight.intensity = daylight.sunIntensity;
+    windowLight.color.copy(daylight.sunColor);
+    windowLight.position.set(daylight.sunX, daylight.sunY, -5.5);
+
+    skyMaterial.color.copy(daylight.skyColor);
+    skyMaterial.emissive.copy(daylight.skyColor);
+    skyMaterial.emissiveIntensity = daylight.skyEmissiveIntensity;
+
+    if (scene.background instanceof THREE.Color) {
+      scene.background.copy(daylight.bgColor);
+    }
+
+    lightShaftMaterial.color.copy(daylight.sunColor);
+    lightShaftMaterial.opacity = daylight.shaftOpacity;
+    lightShaftGroup.visible = daylight.shaftOpacity > 0.002;
+
     const blindHeight =
       state.blindState === 'open' ? BLIND_OPEN_HEIGHT : BLIND_CLOSED_HEIGHT;
     setBlindHeight(blindHeight);
@@ -627,10 +787,11 @@ export function buildBedroomDiorama(): BedroomDiorama {
     const alpha = Math.min(1, 1 - Math.exp(-dt * ANIM_SPEED));
 
     const lightLevel = getLightLevel(targetState);
+    const daylight = computeDaylightTargets(targetState);
     const targetCeiling = LIGHT_ON_POINT_INTENSITY * lightLevel;
     const targetAmbient = THREE.MathUtils.lerp(
-      LIGHT_OFF_AMBIENT_INTENSITY,
-      LIGHT_ON_AMBIENT_INTENSITY,
+      LIGHT_OFF_AMBIENT_INTENSITY + daylight.solar * 0.18,
+      LIGHT_ON_AMBIENT_INTENSITY + daylight.solar * 0.1,
       lightLevel,
     );
     const targetBulb = THREE.MathUtils.lerp(
@@ -652,6 +813,17 @@ export function buildBedroomDiorama(): BedroomDiorama {
     const nextBulb = THREE.MathUtils.lerp(bulbMaterial.emissiveIntensity, targetBulb, alpha);
     const nextAcLed = THREE.MathUtils.lerp(acLedMaterial.emissiveIntensity, targetAcLed, alpha);
     const nextBlind = THREE.MathUtils.lerp(currentBlindHeight, targetBlind, alpha);
+    const nextSun = THREE.MathUtils.lerp(windowLight.intensity, daylight.sunIntensity, alpha);
+    const nextSkyEmissive = THREE.MathUtils.lerp(
+      skyMaterial.emissiveIntensity,
+      daylight.skyEmissiveIntensity,
+      alpha,
+    );
+    const nextShaft = THREE.MathUtils.lerp(
+      lightShaftMaterial.opacity,
+      daylight.shaftOpacity,
+      alpha,
+    );
 
     ceilingLight.intensity = nextCeiling;
     ambientLight.intensity = nextAmbient;
@@ -661,6 +833,24 @@ export function buildBedroomDiorama(): BedroomDiorama {
     acLedMaterial.emissiveIntensity = nextAcLed;
     acLedMaterial.color.lerp(targetState.acOn ? acLedOnColor : acLedOffColor, alpha);
     acLedMaterial.emissive.lerp(targetState.acOn ? acLedOnColor : acLedOffColor, alpha);
+
+    windowLight.intensity = nextSun;
+    windowLight.color.lerp(daylight.sunColor, alpha);
+    windowLight.position.x = THREE.MathUtils.lerp(windowLight.position.x, daylight.sunX, alpha);
+    windowLight.position.y = THREE.MathUtils.lerp(windowLight.position.y, daylight.sunY, alpha);
+
+    skyMaterial.color.lerp(daylight.skyColor, alpha);
+    skyMaterial.emissive.lerp(daylight.skyColor, alpha);
+    skyMaterial.emissiveIntensity = nextSkyEmissive;
+
+    if (scene.background instanceof THREE.Color) {
+      scene.background.lerp(daylight.bgColor, alpha);
+    }
+
+    lightShaftMaterial.color.lerp(daylight.sunColor, alpha);
+    lightShaftMaterial.opacity = nextShaft;
+    lightShaftGroup.visible = nextShaft > 0.002;
+
     setBlindHeight(nextBlind);
 
     const settled =
@@ -668,7 +858,9 @@ export function buildBedroomDiorama(): BedroomDiorama {
       Math.abs(nextAmbient - targetAmbient) < eps &&
       Math.abs(nextBulb - targetBulb) < eps &&
       Math.abs(nextAcLed - targetAcLed) < eps &&
-      Math.abs(nextBlind - targetBlind) < eps;
+      Math.abs(nextBlind - targetBlind) < eps &&
+      Math.abs(nextSun - daylight.sunIntensity) < eps &&
+      Math.abs(nextShaft - daylight.shaftOpacity) < eps;
 
     if (settled) {
       applyState(targetState);
@@ -684,6 +876,10 @@ export function buildBedroomDiorama(): BedroomDiorama {
     acLedEmissiveIntensity: acLedMaterial.emissiveIntensity,
     acLedColorHex: acLedMaterial.emissive.getHex(),
     blindCoverageFraction: computeBlindCoverage(scene, blindPanel),
+    sunLightIntensity: windowLight.intensity,
+    sunColorHex: windowLight.color.getHex(),
+    windowSkyColorHex: skyMaterial.color.getHex(),
+    lightShaftOpacity: lightShaftMaterial.opacity,
   });
 
   const dispose = (): void => {

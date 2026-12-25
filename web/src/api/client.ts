@@ -1,11 +1,15 @@
-import type {
-  AcPatch,
-  BlindPatch,
-  Device,
-  DevicePatch,
-  DimmableLightPatch,
-  DoorSensorPatch,
-  HomeState,
+import {
+  DEFAULT_MAX_TELEMETRY_SAMPLES,
+  type AcPatch,
+  type BlindPatch,
+  type Device,
+  type DevicePatch,
+  type DimmableLightPatch,
+  type DoorSensorPatch,
+  type HistoryResponse,
+  type HomeState,
+  type SimPatch,
+  type TelemetrySample,
 } from '@smart-home/shared';
 
 export function mergeHomeState(
@@ -173,6 +177,62 @@ export async function patchDeviceState(
   });
   if (!res.ok) {
     let message = `Update failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) {
+        message = body.error;
+      }
+    } catch {
+      // ignore non-JSON error bodies
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as HomeState;
+}
+
+export function appendTelemetrySample(
+  existing: TelemetrySample[],
+  sample: TelemetrySample,
+  maxSamples: number = DEFAULT_MAX_TELEMETRY_SAMPLES,
+): TelemetrySample[] {
+  const last = existing[existing.length - 1];
+  if (last && last.simTimestamp === sample.simTimestamp) {
+    if (
+      last.roomTempC === sample.roomTempC &&
+      last.outdoorTempC === sample.outdoorTempC
+    ) {
+      return existing;
+    }
+    const next = existing.slice(0, -1);
+    next.push(sample);
+    return next;
+  }
+  if (last && sample.simTimestamp < last.simTimestamp) {
+    return existing;
+  }
+  const next = [...existing, sample];
+  if (next.length > maxSamples) {
+    return next.slice(next.length - maxSamples);
+  }
+  return next;
+}
+
+export async function fetchHistory(roomId: string): Promise<HistoryResponse> {
+  const res = await fetch(`/api/history?roomId=${encodeURIComponent(roomId)}`);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch history (${res.status})`);
+  }
+  return (await res.json()) as HistoryResponse;
+}
+
+export async function patchSimState(patch: SimPatch): Promise<HomeState> {
+  const res = await fetch('/api/sim', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    let message = `Simulation update failed (${res.status})`;
     try {
       const body = (await res.json()) as { error?: string };
       if (body.error) {

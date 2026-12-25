@@ -79,6 +79,8 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
   it('enables WAL mode, records schema_migrations, initializes defaults, and persists state across restarts', async () => {
     const { dir, dbPath } = makeTempDbPath();
     try {
+      let savedRoomTempC = DEFAULT_AMBIENT_TEMP_C;
+      let savedSimTimeMin = 0;
       const s1 = await startTestServer({ dbPath, startSimulation: false });
       try {
         const res = await fetch(`${s1.baseUrl}/api/home`);
@@ -127,12 +129,11 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
         assert.equal(getAc(updated).targetTempC, 20.5);
         assert.equal(getBlind(updated).state, 'open');
 
-        // Advance roomTempC before restart
-        s1.instance.tick();
-        assert.notEqual(
-          getBedroom(s1.instance.store.getState()).roomTempC,
-          DEFAULT_AMBIENT_TEMP_C,
-        );
+        // Advance roomTempC & sim clock before restart
+        const beforeRestartTick = s1.instance.tick();
+        savedRoomTempC = getBedroom(beforeRestartTick.state).roomTempC;
+        savedSimTimeMin = beforeRestartTick.state.sim.simTimeMin;
+        assert.notEqual(savedRoomTempC, DEFAULT_AMBIENT_TEMP_C);
       } finally {
         await s1.stop();
       }
@@ -160,7 +161,7 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
         inspectDb.close();
       }
 
-      // Second startup: same DB file restores persisted JSON document
+      // Second startup: same DB file restores persisted JSON document including checkpointed roomTempC & sim
       const s2 = await startTestServer({ dbPath, startSimulation: false });
       try {
         const res = await fetch(`${s2.baseUrl}/api/home`);
@@ -171,8 +172,8 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
         assert.equal(getAc(restored).on, true);
         assert.equal(getAc(restored).targetTempC, 20.5);
         assert.equal(getBlind(restored).state, 'open');
-        // Room temp starts at ambient on fresh startup in Slice 7 (checkpointing comes in Slice 8)
-        assert.equal(getBedroom(restored).roomTempC, DEFAULT_AMBIENT_TEMP_C);
+        assert.equal(getBedroom(restored).roomTempC, savedRoomTempC);
+        assert.equal(restored.sim.simTimeMin, savedSimTimeMin);
       } finally {
         await s2.stop();
       }
@@ -261,6 +262,7 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
       dbPath,
       startSimulation: false,
       tempStepC: 1.5,
+      legacySimplePhysics: true,
     });
     try {
       await fetch(`${s.baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
@@ -297,6 +299,7 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
       dbPath,
       startSimulation: false,
       tempStepC: 0.5,
+      legacySimplePhysics: true,
     });
     try {
       const controller = new AbortController();
@@ -495,6 +498,104 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
         body: JSON.stringify({ on: true }),
       });
       assert.equal(patchRes.status, 403);
+    } finally {
+      await s.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports PATCH /api/sim, GET /api/history, coupled solar/blind physics, and telemetry pruning', async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const s = await startTestServer({
+      dbPath,
+      startSimulation: false,
+      maxTelemetrySamples: 5,
+      sessionTtlMs: 50,
+    });
+    try {
+      // PATCH /api/sim validation
+      for (const bad of [{}, { speed: 2 }, { speed: '10' }, { speed: 10, extra: 1 }]) {
+        const res = await fetch(`${s.baseUrl}/api/sim`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bad),
+        });
+        assert.equal(res.status, 400, `Expected 400 for ${JSON.stringify(bad)}`);
+      }
+      const crossOrigin = await fetch(`${s.baseUrl}/api/sim`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ speed: 10 }),
+      });
+      assert.equal(crossOrigin.status, 403);
+
+      // Accept valid speeds
+      const simRes = await fetch(`${s.baseUrl}/api/sim`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ speed: 60 }),
+      });
+      assert.equal(simRes.status, 200);
+      assert.equal(((await simRes.json()) as HomeState).sim.speed, 60);
+
+      // Coupled physics comparison using store directly
+      const { stepRoomTempCoupled } = await import('./store.js');
+      const noonMin = 12 * 60;
+      const cooledClosed = stepRoomTempCoupled({
+        currentTempC: 28,
+        acOn: true,
+        acTargetTempC: 20,
+        blindState: 'closed',
+        simTimeMin: noonMin,
+        deltaSimMinutes: 10,
+      });
+      const cooledOpen = stepRoomTempCoupled({
+        currentTempC: 28,
+        acOn: true,
+        acTargetTempC: 20,
+        blindState: 'open',
+        simTimeMin: noonMin,
+        deltaSimMinutes: 10,
+      });
+      assert.ok(
+        cooledClosed < cooledOpen,
+        `Closed blinds (${cooledClosed}) should cool faster than open blinds (${cooledOpen})`,
+      );
+
+      const driftedClosed = stepRoomTempCoupled({
+        currentTempC: 24,
+        acOn: false,
+        acTargetTempC: 24,
+        blindState: 'closed',
+        simTimeMin: noonMin,
+        deltaSimMinutes: 30,
+      });
+      const driftedOpen = stepRoomTempCoupled({
+        currentTempC: 24,
+        acOn: false,
+        acTargetTempC: 24,
+        blindState: 'open',
+        simTimeMin: noonMin,
+        deltaSimMinutes: 30,
+      });
+      assert.ok(
+        driftedOpen > driftedClosed,
+        `Open blinds (${driftedOpen}) should add daytime solar gain over closed (${driftedClosed})`,
+      );
+
+      // Telemetry retention cap on non-default session pruned on TTL
+      const idleSid = 'telemetry_idle_session_01';
+      s.instance.store.touchSession(idleSid);
+      for (let i = 0; i < 8; i++) {
+        s.instance.tick(idleSid);
+      }
+      assert.equal(s.instance.store.getTelemetryRowCount(idleSid, BEDROOM_ROOM_ID), 5);
+      const pruned = s.instance.pruneIdleSessions(Date.now() + 1000);
+      assert.ok(pruned.includes(idleSid));
+      assert.equal(s.instance.store.getTelemetryRowCount(idleSid, BEDROOM_ROOM_ID), 0);
     } finally {
       await s.stop();
       fs.rmSync(dir, { recursive: true, force: true });

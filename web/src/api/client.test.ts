@@ -5,18 +5,24 @@ import {
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  DEFAULT_SIM_START_MINUTES,
   HOME_SCHEMA_VERSION,
+  computeOutdoorTempC,
   type AcDevice,
   type BlindDevice,
   type DimmableLightDevice,
   type HomeState,
+  type TelemetrySample,
 } from '@smart-home/shared';
 import {
+  appendTelemetrySample,
   beginOptimisticMutation,
   createOptimisticHomeState,
+  fetchHistory,
   fetchHomeState,
   mergeHomeState,
   patchDeviceState,
+  patchSimState,
   projectHomeState,
   receiveServerState,
   reconcileServerSnapshot,
@@ -69,6 +75,11 @@ function makeHomeState(overrides?: {
         state: overrides?.blindState ?? 'closed',
       },
     ],
+    sim: {
+      simTimeMin: DEFAULT_SIM_START_MINUTES,
+      speed: 1,
+      outdoorTempC: computeOutdoorTempC(DEFAULT_SIM_START_MINUTES),
+    },
     revision: overrides?.revision ?? 0,
     updatedAt: overrides?.updatedAt ?? '2026-12-24T00:00:00.000Z',
   };
@@ -345,5 +356,54 @@ describe('web/src/api/client — V2 state ordering and HTTP/SSE transport', () =
       allowRevisionReset: true,
     });
     assert.deepEqual(projectHomeState(racingStore), afterPatch);
+  });
+
+  it('appends bounded telemetry samples monotonically and calls /api/history and /api/sim', async () => {
+    const base: TelemetrySample[] = [];
+    const s1: TelemetrySample = { roomId: BEDROOM_ROOM_ID, simTimestamp: 600, roomTempC: 28, outdoorTempC: 26.3 };
+    const s2: TelemetrySample = { roomId: BEDROOM_ROOM_ID, simTimestamp: 601, roomTempC: 27.8, outdoorTempC: 26.4 };
+    const s3: TelemetrySample = { roomId: BEDROOM_ROOM_ID, simTimestamp: 602, roomTempC: 27.5, outdoorTempC: 26.4 };
+    const s4: TelemetrySample = { roomId: BEDROOM_ROOM_ID, simTimestamp: 603, roomTempC: 27.2, outdoorTempC: 26.5 };
+
+    let list = appendTelemetrySample(base, s1, 3);
+    list = appendTelemetrySample(list, s1, 3); // exact duplicate -> unchanged ref
+    list = appendTelemetrySample(list, s2, 3);
+    // out-of-order older sample ignored
+    assert.deepEqual(
+      appendTelemetrySample(list, { ...s1, simTimestamp: 599 }, 3),
+      list,
+    );
+    list = appendTelemetrySample(list, s3, 3);
+    list = appendTelemetrySample(list, s4, 3); // caps to 3
+    assert.deepEqual(list, [s2, s3, s4]);
+
+    const originalFetch = globalThis.fetch;
+    try {
+      const expected = makeHomeState({ revision: 2 });
+      expected.sim.speed = 60;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (input === `/api/history?roomId=${BEDROOM_ROOM_ID}` && (!init || !init.method)) {
+          return new Response(
+            JSON.stringify({ roomId: BEDROOM_ROOM_ID, samples: list }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (input === '/api/sim' && init?.method === 'PATCH') {
+          return new Response(JSON.stringify(expected), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch;
+
+      const hist = await fetchHistory(BEDROOM_ROOM_ID);
+      assert.deepEqual(hist.samples, list);
+
+      const simUpdated = await patchSimState({ speed: 60 });
+      assert.equal(simUpdated.sim.speed, 60);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

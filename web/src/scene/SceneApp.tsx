@@ -4,6 +4,7 @@ import {
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  formatSimClock,
   type AcDevice,
   type BlindDevice,
   type DimmableLightDevice,
@@ -35,6 +36,7 @@ function toBedroomSceneState(state: HomeState): BedroomSceneState | null {
     lightBrightness: light.brightness,
     acOn: ac.on,
     blindState: blind.state,
+    simTimeMin: state.sim.simTimeMin,
   };
 }
 
@@ -185,7 +187,7 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
           </div>
         )}
 
-        {bedroom && light && ac && blind && (
+        {state && bedroom && light && ac && blind && (
           <ul className="scene-chips" aria-label="Live bedroom state">
             <li className={`scene-chip ${light.on ? 'scene-chip--light-on' : ''}`}>
               <span className="scene-chip__label">{light.label}</span>
@@ -204,6 +206,12 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
             <li className="scene-chip">
               <span className="scene-chip__label">Room</span>
               <strong>{bedroom.roomTempC.toFixed(1)}°C</strong>
+            </li>
+            <li className="scene-chip">
+              <span className="scene-chip__label">Clock</span>
+              <strong>
+                {formatSimClock(state.sim.simTimeMin)} · {state.sim.outdoorTempC.toFixed(1)}°C out
+              </strong>
             </li>
           </ul>
         )}

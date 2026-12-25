@@ -15,6 +15,9 @@ import {
   DEFAULT_AMBIENT_TEMP_C,
   LIGHT_MAX_BRIGHTNESS,
   LIGHT_MIN_BRIGHTNESS,
+  ROOM_MAX_TEMP_C,
+  ROOM_MIN_TEMP_C,
+  SIM_SPEEDS,
   type HomeState,
 } from '@smart-home/shared';
 import { createApp } from './app.js';
@@ -90,9 +93,15 @@ function assertValidHomeState(state: HomeState, context: string): void {
   assert.ok(bedroom, `${context}: missing bedroom`);
   assert.ok(Number.isFinite(bedroom.roomTempC), context);
   assert.ok(
-    bedroom.roomTempC >= AC_MIN_TEMP_C && bedroom.roomTempC <= AC_MAX_TEMP_C,
-    `${context}: roomTempC ${bedroom.roomTempC} outside [${AC_MIN_TEMP_C}, ${AC_MAX_TEMP_C}]`,
+    bedroom.roomTempC >= ROOM_MIN_TEMP_C && bedroom.roomTempC <= ROOM_MAX_TEMP_C,
+    `${context}: roomTempC ${bedroom.roomTempC} outside [${ROOM_MIN_TEMP_C}, ${ROOM_MAX_TEMP_C}]`,
   );
+  assert.ok(Number.isFinite(state.sim.simTimeMin), context);
+  assert.ok(
+    (SIM_SPEEDS as readonly number[]).includes(state.sim.speed),
+    context,
+  );
+  assert.ok(Number.isFinite(state.sim.outdoorTempC), context);
 
   for (const device of state.devices) {
     if (device.type === 'light_dimmable') {

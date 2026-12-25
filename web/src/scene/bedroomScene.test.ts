@@ -254,4 +254,68 @@ describe('V2 Slice 7 — 3D bedroom diorama visual state & dimmer intensity', ()
       diorama.dispose();
     }
   });
+
+  it('ties sunlight, sky tint, and window light shafts to the simulation clock and blind state', () => {
+    const diorama = buildBedroomDiorama();
+    try {
+      // Midday (12:00) with blind open -> strong sun, bright sky, visible light shaft
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'open',
+        simTimeMin: 12 * 60,
+      });
+      const noonOpen = diorama.readVisuals();
+
+      // Midday (12:00) with blind closed -> reduced sun, zero light shaft
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        simTimeMin: 12 * 60,
+      });
+      const noonClosed = diorama.readVisuals();
+
+      // Midnight (00:00) with blind open -> dim moonlight, darker sky, zero light shaft
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'open',
+        simTimeMin: 0,
+      });
+      const nightOpen = diorama.readVisuals();
+
+      assert.ok(noonOpen.sunLightIntensity > noonClosed.sunLightIntensity);
+      assert.ok(noonOpen.sunLightIntensity > nightOpen.sunLightIntensity * 3);
+      assert.ok(noonOpen.lightShaftOpacity > 0.1);
+      assert.equal(noonClosed.lightShaftOpacity, 0);
+      assert.equal(nightOpen.lightShaftOpacity, 0);
+      assert.notEqual(noonOpen.windowSkyColorHex, nightOpen.windowSkyColorHex);
+
+      // Verify sunbeam connects flush to the floor sunlight patch (no mid-air gap)
+      diorama.scene.updateMatrixWorld(true);
+      const beam = diorama.scene.getObjectByName('window-light-beam');
+      const patch = diorama.scene.getObjectByName('window-light-patch');
+      assert.ok(beam && patch, 'expected window-light-beam and window-light-patch');
+      const beamBox = new THREE.Box3().setFromObject(beam);
+      const patchBox = new THREE.Box3().setFromObject(patch);
+      assert.ok(
+        Math.abs(beamBox.min.y - patchBox.min.y) < 0.001,
+        `beam bottom (${beamBox.min.y}) must meet floor patch (${patchBox.min.y})`,
+      );
+      assert.ok(
+        Math.abs(beamBox.max.z - patchBox.max.z) < 0.001,
+        `beam max.z (${beamBox.max.z}) must meet floor patch max.z (${patchBox.max.z})`,
+      );
+      assert.ok(
+        Math.abs(beamBox.max.x - patchBox.max.x) < 0.001,
+        `beam max.x (${beamBox.max.x}) must meet floor patch max.x (${patchBox.max.x})`,
+      );
+    } finally {
+      diorama.dispose();
+    }
+  });
 });
