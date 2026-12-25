@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import {
   buildBedroomDiorama,
-  frameBedroomCamera,
   type BedroomDiorama,
   type BedroomSceneState,
   type BedroomVisualReadout,
@@ -15,6 +14,7 @@ export interface BedroomViewportOptions {
 export interface BedroomViewport {
   applyState(state: BedroomSceneState): void;
   setTargetState(state: BedroomSceneState): void;
+  setActiveRoom(roomId: string, options?: { immediate?: boolean }): void;
   readVisuals(): BedroomVisualReadout;
   dispose(): void;
 }
@@ -113,7 +113,7 @@ export function mountBedroomViewport(
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
     renderer.setSize(width, height, false);
-    frameBedroomCamera(diorama.camera, width, height);
+    diorama.setViewportSize(width, height);
     renderFrame();
   };
 
@@ -131,6 +131,14 @@ export function mountBedroomViewport(
     setTargetState(state) {
       diorama.setTargetState(state);
       startAnimation();
+    },
+    setActiveRoom(roomId, opts) {
+      diorama.setActiveRoom(roomId, opts);
+      if (opts?.immediate) {
+        renderFrame();
+      } else {
+        startAnimation();
+      }
     },
     readVisuals: () => diorama.readVisuals(),
     dispose() {

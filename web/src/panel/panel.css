@@ -395,3 +395,75 @@ body {
 .chart-swatch--outdoor {
   background: #9ca3af;
 }
+
+.room-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 0.5rem;
+  background: #e5e7eb;
+  padding: 0.3rem;
+  border-radius: 12px;
+}
+
+.room-tab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border: none;
+  border-radius: 9px;
+  padding: 0.6rem 0.9rem;
+  background: transparent;
+  color: #374151;
+  font-size: 0.92rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.room-tab:hover {
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.room-tab--active {
+  background: #ffffff;
+  color: #111827;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.room-tab__temp {
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+  color: #6b7280;
+}
+
+.room-tab--active .room-tab__temp {
+  color: #2563eb;
+}
+
+.door-card {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 1.25rem;
+}
+
+.door-card__info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1 1 240px;
+}
+
+.door-card__title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.door-toggle-btn {
+  width: auto;
+  min-width: 140px;
+}

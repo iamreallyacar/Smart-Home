@@ -22,6 +22,15 @@ export const BEDROOM_LIGHT_ID = 'bedroom-light';
 export const BEDROOM_AC_ID = 'bedroom-ac';
 export const BEDROOM_BLIND_ID = 'bedroom-blind';
 
+export const LIVING_ROOM_ID = 'living-room';
+export const LIVING_LIGHT_ID = 'living-light';
+export const LIVING_AC_ID = 'living-ac';
+export const LIVING_BLIND_ID = 'living-blind';
+
+export const CONNECTING_DOOR_ID = 'connecting-door';
+
+export const ROOM_IDS = [BEDROOM_ROOM_ID, LIVING_ROOM_ID] as const;
+
 export type BlindState = 'open' | 'closed';
 export type DoorState = 'open' | 'closed';
 

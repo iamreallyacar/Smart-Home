@@ -8,6 +8,7 @@ import {
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  CONNECTING_DOOR_ID,
   DEFAULT_AMBIENT_TEMP_C,
   DEFAULT_MAX_TELEMETRY_SAMPLES,
   DEFAULT_SIM_MINUTES_PER_TICK,
@@ -15,6 +16,10 @@ import {
   HOME_SCHEMA_VERSION,
   LIGHT_MAX_BRIGHTNESS,
   LIGHT_MIN_BRIGHTNESS,
+  LIVING_AC_ID,
+  LIVING_BLIND_ID,
+  LIVING_LIGHT_ID,
+  LIVING_ROOM_ID,
   ROOM_MAX_TEMP_C,
   ROOM_MIN_TEMP_C,
   SIM_SPEEDS,
@@ -31,6 +36,7 @@ import {
   type DimmableLightPatch,
   type DoorSensorDevice,
   type DoorSensorPatch,
+  type DoorState,
   type HistoryResponse,
   type HomeState,
   type RoomState,
@@ -87,6 +93,11 @@ export function createDefaultPersistedHome(
         name: 'Bedroom',
         roomTempC: ambientTempC,
       },
+      {
+        id: LIVING_ROOM_ID,
+        name: 'Living Room',
+        roomTempC: ambientTempC,
+      },
     ],
     devices: [
       {
@@ -111,6 +122,37 @@ export function createDefaultPersistedHome(
         type: 'blind',
         label: 'Window Blind',
         state: 'closed',
+      },
+      {
+        id: LIVING_LIGHT_ID,
+        roomId: LIVING_ROOM_ID,
+        type: 'light_dimmable',
+        label: 'Living Light',
+        on: false,
+        brightness: DEFAULT_LIGHT_BRIGHTNESS,
+      },
+      {
+        id: LIVING_AC_ID,
+        roomId: LIVING_ROOM_ID,
+        type: 'ac',
+        label: 'Living AC',
+        on: false,
+        targetTempC: 23,
+      },
+      {
+        id: LIVING_BLIND_ID,
+        roomId: LIVING_ROOM_ID,
+        type: 'blind',
+        label: 'Living Blind',
+        state: 'open',
+      },
+      {
+        id: CONNECTING_DOOR_ID,
+        roomId: BEDROOM_ROOM_ID,
+        type: 'door_sensor',
+        label: 'Connecting Door',
+        state: 'closed',
+        connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID],
       },
     ],
     sim: {
@@ -191,6 +233,7 @@ function hydrateHomeState(
     speed,
     outdoorTempC: computeOutdoorTempC(simTimeMin),
   };
+  const defaults = createDefaultPersistedHome(ambientTempC);
   const rooms: RoomState[] = doc.rooms.map((room) => ({
     id: room.id,
     name: room.name,
@@ -199,10 +242,29 @@ function hydrateHomeState(
         ? roundToTenth(clampRoomTemp(room.roomTempC))
         : ambientTempC,
   }));
+  const existingRoomIds = new Set(rooms.map((r) => r.id));
+  for (const defaultRoom of defaults.rooms) {
+    if (!existingRoomIds.has(defaultRoom.id)) {
+      rooms.push({
+        id: defaultRoom.id,
+        name: defaultRoom.name,
+        roomTempC: defaultRoom.roomTempC ?? ambientTempC,
+      });
+    }
+  }
+
+  const devices: Device[] = doc.devices.map(cloneDevice);
+  const existingDeviceIds = new Set(devices.map((d) => d.id));
+  for (const defaultDevice of defaults.devices) {
+    if (!existingDeviceIds.has(defaultDevice.id)) {
+      devices.push(cloneDevice(defaultDevice));
+    }
+  }
+
   return {
     schemaVersion: HOME_SCHEMA_VERSION,
     rooms,
-    devices: doc.devices.map(cloneDevice),
+    devices,
     sim,
     revision: 0,
     updatedAt: new Date(nowMs).toISOString(),
@@ -409,6 +471,44 @@ const SOLAR_AMBIENT_OFFSET_C = 2.5;
 const AC_COOL_RATE_CLOSED_PER_MIN = 0.25;
 const AC_OPEN_BLIND_EFFICIENCY = 0.68;
 const AC_SOLAR_OPPOSITION_PER_MIN = 0.04;
+const DOOR_BLEED_RATE_PER_MIN = 0.06;
+
+function advanceSingleRoomTemp(
+  temp: number,
+  acOn: boolean,
+  acTargetTempC: number,
+  blindState: BlindState,
+  tMin: number,
+  dt: number,
+): number {
+  const outdoorTempC = computeOutdoorTempC(tMin);
+  const solarFactor = computeSolarFactor(tMin);
+  const blindOpen = blindState === 'open';
+  let next = temp;
+
+  if (acOn) {
+    const rate =
+      AC_COOL_RATE_CLOSED_PER_MIN * (blindOpen ? AC_OPEN_BLIND_EFFICIENCY : 1);
+    const maxDelta = rate * dt;
+    const diff = acTargetTempC - next;
+    if (Math.abs(diff) <= maxDelta) {
+      next = acTargetTempC;
+    } else {
+      next += Math.sign(diff) * maxDelta;
+    }
+    if (blindOpen && solarFactor > 0) {
+      // Daytime solar gain pushes temperature upward against AC cooling
+      next += AC_SOLAR_OPPOSITION_PER_MIN * solarFactor * dt;
+    }
+  } else {
+    const effectiveAmbient =
+      outdoorTempC + (blindOpen ? SOLAR_AMBIENT_OFFSET_C * solarFactor : 0);
+    const driftAlpha = 1 - Math.exp(-DRIFT_RATE_PER_MIN * dt);
+    next += (effectiveAmbient - next) * driftAlpha;
+  }
+
+  return clampRoomTemp(next);
+}
 
 export function stepRoomTempCoupled(input: CoupledThermalInput): number {
   const steps = Math.max(1, Math.ceil(input.deltaSimMinutes));
@@ -417,35 +517,82 @@ export function stepRoomTempCoupled(input: CoupledThermalInput): number {
 
   for (let i = 0; i < steps; i++) {
     const tMin = input.simTimeMin + i * dt;
-    const outdoorTempC = computeOutdoorTempC(tMin);
-    const solarFactor = computeSolarFactor(tMin);
-    const blindOpen = input.blindState === 'open';
-
-    if (input.acOn) {
-      const rate =
-        AC_COOL_RATE_CLOSED_PER_MIN * (blindOpen ? AC_OPEN_BLIND_EFFICIENCY : 1);
-      const maxDelta = rate * dt;
-      const diff = input.acTargetTempC - temp;
-      if (Math.abs(diff) <= maxDelta) {
-        temp = input.acTargetTempC;
-      } else {
-        temp += Math.sign(diff) * maxDelta;
-      }
-      if (blindOpen && solarFactor > 0) {
-        // Daytime solar gain pushes temperature upward against AC cooling
-        temp += AC_SOLAR_OPPOSITION_PER_MIN * solarFactor * dt;
-      }
-    } else {
-      const effectiveAmbient =
-        outdoorTempC + (blindOpen ? SOLAR_AMBIENT_OFFSET_C * solarFactor : 0);
-      const driftAlpha = 1 - Math.exp(-DRIFT_RATE_PER_MIN * dt);
-      temp += (effectiveAmbient - temp) * driftAlpha;
-    }
-
-    temp = clampRoomTemp(temp);
+    temp = advanceSingleRoomTemp(
+      temp,
+      input.acOn,
+      input.acTargetTempC,
+      input.blindState,
+      tMin,
+      dt,
+    );
   }
 
   return roundToTenth(clampRoomTemp(temp));
+}
+
+export interface MultiRoomThermalInput {
+  rooms: Array<{
+    id: string;
+    currentTempC: number;
+    acOn: boolean;
+    acTargetTempC: number;
+    blindState: BlindState;
+  }>;
+  doors: Array<{
+    state: DoorState;
+    connectsRoomIds: [string, string];
+  }>;
+  simTimeMin: number;
+  deltaSimMinutes: number;
+}
+
+export function stepRoomsTempCoupled(
+  input: MultiRoomThermalInput,
+): Record<string, number> {
+  const steps = Math.max(1, Math.ceil(input.deltaSimMinutes));
+  const dt = input.deltaSimMinutes / steps;
+  const temps = new Map<string, number>();
+  for (const room of input.rooms) {
+    temps.set(room.id, room.currentTempC);
+  }
+
+  const bleedAlpha = 0.5 * (1 - Math.exp(-DOOR_BLEED_RATE_PER_MIN * dt));
+
+  for (let i = 0; i < steps; i++) {
+    const tMin = input.simTimeMin + i * dt;
+    for (const room of input.rooms) {
+      const current = temps.get(room.id)!;
+      temps.set(
+        room.id,
+        advanceSingleRoomTemp(
+          current,
+          room.acOn,
+          room.acTargetTempC,
+          room.blindState,
+          tMin,
+          dt,
+        ),
+      );
+    }
+
+    // Apply symmetric inter-room heat bleed across open connecting doors
+    for (const door of input.doors) {
+      if (door.state !== 'open') continue;
+      const [roomA, roomB] = door.connectsRoomIds;
+      const tempA = temps.get(roomA);
+      const tempB = temps.get(roomB);
+      if (tempA === undefined || tempB === undefined) continue;
+      const bleed = (tempB - tempA) * bleedAlpha;
+      temps.set(roomA, clampRoomTemp(tempA + bleed));
+      temps.set(roomB, clampRoomTemp(tempB - bleed));
+    }
+  }
+
+  const result: Record<string, number> = {};
+  for (const [roomId, temp] of temps.entries()) {
+    result[roomId] = roundToTenth(clampRoomTemp(temp));
+  }
+  return result;
 }
 
 export type UpdateDeviceResult =
@@ -950,9 +1097,6 @@ export class HomeStateStore {
     const ac = entry.state.devices.find(
       (d): d is AcDevice => d.roomId === BEDROOM_ROOM_ID && d.type === 'ac',
     );
-    const blind = entry.state.devices.find(
-      (d): d is BlindDevice => d.roomId === BEDROOM_ROOM_ID && d.type === 'blind',
-    );
 
     if (this.legacySimplePhysics) {
       const nextTemp = stepRoomTemp(
@@ -981,18 +1125,38 @@ export class HomeStateStore {
     const prevSimTimeMin = entry.state.sim.simTimeMin;
     const nextSimTimeMin = prevSimTimeMin + deltaSimMinutes;
     const nextOutdoorTempC = computeOutdoorTempC(nextSimTimeMin);
-    const nextTemp = stepRoomTempCoupled({
-      currentTempC: bedroom.roomTempC,
-      acOn: ac?.on ?? false,
-      acTargetTempC: ac?.targetTempC ?? this.ambientTempC,
-      blindState: blind?.state ?? 'closed',
+
+    const doorDevices = entry.state.devices.filter(
+      (d): d is DoorSensorDevice => d.type === 'door_sensor',
+    );
+    const nextTemps = stepRoomsTempCoupled({
+      rooms: entry.state.rooms.map((room) => {
+        const roomAc = entry.state.devices.find(
+          (d): d is AcDevice => d.roomId === room.id && d.type === 'ac',
+        );
+        const roomBlind = entry.state.devices.find(
+          (d): d is BlindDevice => d.roomId === room.id && d.type === 'blind',
+        );
+        return {
+          id: room.id,
+          currentTempC: room.roomTempC,
+          acOn: roomAc?.on ?? false,
+          acTargetTempC: roomAc?.targetTempC ?? this.ambientTempC,
+          blindState: roomBlind?.state ?? 'closed',
+        };
+      }),
+      doors: doorDevices.map((d) => ({
+        state: d.state,
+        connectsRoomIds: [d.connectsRoomIds[0], d.connectsRoomIds[1]],
+      })),
       simTimeMin: prevSimTimeMin,
       deltaSimMinutes,
     });
 
-    const nextRooms = entry.state.rooms.map((room, index) =>
-      index === bedroomIndex ? { ...room, roomTempC: nextTemp } : { ...room },
-    );
+    const nextRooms = entry.state.rooms.map((room) => ({
+      ...room,
+      roomTempC: nextTemps[room.id] ?? room.roomTempC,
+    }));
     const nextSim: SimState = {
       simTimeMin: nextSimTimeMin,
       speed: entry.state.sim.speed,

@@ -12,7 +12,12 @@ import {
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  CONNECTING_DOOR_ID,
   DEFAULT_AMBIENT_TEMP_C,
+  LIVING_AC_ID,
+  LIVING_BLIND_ID,
+  LIVING_LIGHT_ID,
+  LIVING_ROOM_ID,
   ROOM_MAX_TEMP_C,
   ROOM_MIN_TEMP_C,
   SIM_SPEEDS,
@@ -340,6 +345,91 @@ describe('Slice 8 — Simulation clock scaling, coupled thermal physics & bounde
           restarted.close();
         }
       } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+});
+
+describe('Slice 9 — Multi-room concurrent cross-room mutations & door bleed chaos', () => {
+  it('preserves thermal bounds, door state validity, and per-room telemetry caps under deterministic-seed chaos', async () => {
+    const seeds = [20261226, 9001];
+    const maxSamples = 20;
+
+    for (const seed of seeds) {
+      const rng = createRng(seed);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smart-home-s9-chaos-'));
+      const dbPath = path.join(dir, 's9-chaos.db');
+
+      const instance = createApp({
+        dbPath,
+        startSimulation: false,
+        maxTelemetrySamples: maxSamples,
+      });
+      const server = http.createServer(instance.app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      try {
+        for (let round = 0; round < 35; round++) {
+          const requests: Promise<void>[] = [];
+          const batchSize = 2 + Math.floor(rng() * 4);
+
+          for (let i = 0; i < batchSize; i++) {
+            const roll = rng();
+            let deviceId: string;
+            let body: Record<string, unknown>;
+            if (roll < 0.2) {
+              deviceId = CONNECTING_DOOR_ID;
+              body = { state: rng() < 0.5 ? 'open' : 'closed' };
+            } else if (roll < 0.4) {
+              deviceId = rng() < 0.5 ? BEDROOM_LIGHT_ID : LIVING_LIGHT_ID;
+              body = { on: rng() < 0.5, brightness: Math.floor(rng() * 101) };
+            } else if (roll < 0.7) {
+              deviceId = rng() < 0.5 ? BEDROOM_AC_ID : LIVING_AC_ID;
+              const halfSteps = Math.floor(rng() * ((AC_MAX_TEMP_C - AC_MIN_TEMP_C) * 2 + 1));
+              body = { on: rng() < 0.5, targetTempC: AC_MIN_TEMP_C + halfSteps * 0.5 };
+            } else {
+              deviceId = rng() < 0.5 ? BEDROOM_BLIND_ID : LIVING_BLIND_ID;
+              body = { state: rng() < 0.5 ? 'open' : 'closed' };
+            }
+
+            requests.push(
+              fetch(`${baseUrl}/api/devices/${deviceId}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              }).then((res) => {
+                assert.equal(res.status, 200);
+              }),
+            );
+          }
+
+          await Promise.all(requests);
+          const { changed, state: after } = instance.tick();
+          assert.equal(changed, true);
+
+          for (const roomId of [BEDROOM_ROOM_ID, LIVING_ROOM_ID]) {
+            const room = after.rooms.find((r) => r.id === roomId);
+            assert.ok(room, `missing room ${roomId}`);
+            assert.ok(Number.isFinite(room.roomTempC));
+            assert.ok(
+              room.roomTempC >= ROOM_MIN_TEMP_C && room.roomTempC <= ROOM_MAX_TEMP_C,
+              `seed ${seed} round ${round}: ${roomId} temp ${room.roomTempC} out of bounds`,
+            );
+            const rowCount = instance.store.getTelemetryRowCount('default', roomId);
+            assert.ok(
+              rowCount <= maxSamples,
+              `seed ${seed} round ${round}: ${roomId} telemetry ${rowCount} > ${maxSamples}`,
+            );
+          }
+        }
+      } finally {
+        instance.close();
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        );
         fs.rmSync(dir, { recursive: true, force: true });
       }
     }

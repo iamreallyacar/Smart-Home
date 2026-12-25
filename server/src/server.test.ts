@@ -13,13 +13,20 @@ import {
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
   BEDROOM_ROOM_ID,
+  CONNECTING_DOOR_ID,
   DEFAULT_AMBIENT_TEMP_C,
   HOME_SCHEMA_VERSION,
   LIGHT_MAX_BRIGHTNESS,
   LIGHT_MIN_BRIGHTNESS,
+  LIVING_AC_ID,
+  LIVING_BLIND_ID,
+  LIVING_LIGHT_ID,
+  LIVING_ROOM_ID,
   type AcDevice,
   type BlindDevice,
   type DimmableLightDevice,
+  type DoorSensorDevice,
+  type HistoryResponse,
   type HomeState,
 } from '@smart-home/shared';
 import { createApp } from './app.js';
@@ -600,5 +607,164 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
       await s.stop();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Slice 9 — Living Room, connecting door_sensor & coupled heat bleed', () => {
+  it('initializes Living Room and connecting door, validates door payloads, and persists across restarts', async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    try {
+      const s1 = await startTestServer({ dbPath, startSimulation: false });
+      try {
+        const home = (await (await fetch(`${s1.baseUrl}/api/home`)).json()) as HomeState;
+        assert.ok(home.rooms.some((r) => r.id === LIVING_ROOM_ID));
+        assert.ok(home.devices.some((d) => d.id === LIVING_LIGHT_ID && d.type === 'light_dimmable'));
+        assert.ok(home.devices.some((d) => d.id === LIVING_AC_ID && d.type === 'ac'));
+        assert.ok(home.devices.some((d) => d.id === LIVING_BLIND_ID && d.type === 'blind'));
+
+        const door = home.devices.find(
+          (d): d is DoorSensorDevice =>
+            d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
+        );
+        assert.ok(door);
+        assert.equal(door.state, 'closed');
+        assert.deepEqual(door.connectsRoomIds, [BEDROOM_ROOM_ID, LIVING_ROOM_ID]);
+
+        // Reject invalid door_sensor payloads
+        for (const bad of [{ state: 'ajar' }, { state: true }, { on: true }, {}]) {
+          const res = await fetch(`${s1.baseUrl}/api/devices/${CONNECTING_DOOR_ID}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bad),
+          });
+          assert.equal(res.status, 400, `Expected 400 for ${JSON.stringify(bad)}`);
+        }
+
+        // Valid updates across Living Room and door
+        const doorRes = await fetch(`${s1.baseUrl}/api/devices/${CONNECTING_DOOR_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'open' }),
+        });
+        assert.equal(doorRes.status, 200);
+
+        const livingLightRes = await fetch(`${s1.baseUrl}/api/devices/${LIVING_LIGHT_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ on: true, brightness: 65 }),
+        });
+        assert.equal(livingLightRes.status, 200);
+
+        const livingAcRes = await fetch(`${s1.baseUrl}/api/devices/${LIVING_AC_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ on: true, targetTempC: 21 }),
+        });
+        assert.equal(livingAcRes.status, 200);
+
+        s1.instance.tick();
+        const histRes = await fetch(`${s1.baseUrl}/api/history?roomId=${LIVING_ROOM_ID}`);
+        assert.equal(histRes.status, 200);
+        const hist = (await histRes.json()) as HistoryResponse;
+        assert.equal(hist.roomId, LIVING_ROOM_ID);
+        assert.ok(hist.samples.length >= 2);
+      } finally {
+        await s1.stop();
+      }
+
+      const s2 = await startTestServer({ dbPath, startSimulation: false });
+      try {
+        const restored = (await (await fetch(`${s2.baseUrl}/api/home`)).json()) as HomeState;
+        const door = restored.devices.find(
+          (d): d is DoorSensorDevice =>
+            d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
+        );
+        const livingLight = restored.devices.find(
+          (d): d is DimmableLightDevice =>
+            d.id === LIVING_LIGHT_ID && d.type === 'light_dimmable',
+        );
+        const livingAc = restored.devices.find(
+          (d): d is AcDevice => d.id === LIVING_AC_ID && d.type === 'ac',
+        );
+        assert.equal(door?.state, 'open');
+        assert.equal(livingLight?.on, true);
+        assert.equal(livingLight?.brightness, 65);
+        assert.equal(livingAc?.on, true);
+        assert.equal(livingAc?.targetTempC, 21);
+      } finally {
+        await s2.stop();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('bleeds heat proportionally between rooms when connecting door is open and isolates them when closed', async () => {
+    const { stepRoomsTempCoupled } = await import('./store.js');
+    // At midnight (00:00) outdoor ~ 21.5C, blinds closed, both ACs off
+    const baseInput = {
+      rooms: [
+        {
+          id: BEDROOM_ROOM_ID,
+          currentTempC: 20,
+          acOn: false,
+          acTargetTempC: 20,
+          blindState: 'closed' as const,
+        },
+        {
+          id: LIVING_ROOM_ID,
+          currentTempC: 30,
+          acOn: false,
+          acTargetTempC: 30,
+          blindState: 'closed' as const,
+        },
+      ],
+      simTimeMin: 0,
+      deltaSimMinutes: 15,
+    };
+
+    const closedTemps = stepRoomsTempCoupled({
+      ...baseInput,
+      doors: [{ state: 'closed', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
+    });
+    const openTemps = stepRoomsTempCoupled({
+      ...baseInput,
+      doors: [{ state: 'open', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
+    });
+
+    assert.ok(
+      openTemps[BEDROOM_ROOM_ID]! > closedTemps[BEDROOM_ROOM_ID]!,
+      `Open door should warm cooler Bedroom (${openTemps[BEDROOM_ROOM_ID]} > ${closedTemps[BEDROOM_ROOM_ID]})`,
+    );
+    assert.ok(
+      openTemps[LIVING_ROOM_ID]! < closedTemps[LIVING_ROOM_ID]!,
+      `Open door should cool warmer Living Room (${openTemps[LIVING_ROOM_ID]} < ${closedTemps[LIVING_ROOM_ID]})`,
+    );
+
+    // Larger ΔT produces stronger bleed over the same interval
+    const smallDiffOpen = stepRoomsTempCoupled({
+      ...baseInput,
+      rooms: [
+        { ...baseInput.rooms[0]!, currentTempC: 24 },
+        { ...baseInput.rooms[1]!, currentTempC: 26 },
+      ],
+      doors: [{ state: 'open', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
+    });
+    const smallDiffClosed = stepRoomsTempCoupled({
+      ...baseInput,
+      rooms: [
+        { ...baseInput.rooms[0]!, currentTempC: 24 },
+        { ...baseInput.rooms[1]!, currentTempC: 26 },
+      ],
+      doors: [{ state: 'closed', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
+    });
+    const largeBleed =
+      openTemps[BEDROOM_ROOM_ID]! - closedTemps[BEDROOM_ROOM_ID]!;
+    const smallBleed =
+      smallDiffOpen[BEDROOM_ROOM_ID]! - smallDiffClosed[BEDROOM_ROOM_ID]!;
+    assert.ok(
+      largeBleed > smallBleed,
+      `Larger ΔT (${largeBleed.toFixed(1)}) should bleed more heat than smaller ΔT (${smallBleed.toFixed(1)})`,
+    );
   });
 });

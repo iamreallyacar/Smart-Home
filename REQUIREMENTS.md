@@ -87,10 +87,10 @@ Give a resident or live-demo visitor a self-contained smart home web app—pairi
 - [x] Persist bounded temperature history in a `telemetry_samples` table keyed by `(session_id, room_id, sim_timestamp)` with per-session retention caps pruned inside `pruneIdleSessions`, load the initial window once via `GET /api/history`, append only the latest point on each SSE tick, render a live temperature trend chart in `web/src/panel/`, and add deterministic-seed fuzz/chaos tests for clock scaling, thermal bounds, and bounded telemetry row counts.
 
 ### Slice 9 — Multi-Room Living Room, Camera Tweening & Door-Sensor Heat Bleed
-- [ ] Add the Living Room (dimmable light, AC, blind, and room thermostat) plus a shared connecting `door_sensor` (`'open' | 'closed'`) between Bedroom and Living Room.
-- [ ] Couple Bedroom and Living Room temperatures in the thermal model so an open connecting door bleeds heat between rooms proportionally to their temperature difference.
-- [ ] Expand the 3D diorama in `web/src/scene/` to render both adjacent rooms and the clickable connecting door with smooth camera tweening driven by `activeRoomId`, and add room switching in `web/src/panel/` synced via `HomeStateProvider` without breaking `panel/` ↔ `scene/` isolation.
-- [ ] Cover multi-room device updates, door-coupled thermal invariants, and concurrent cross-room mutations with automated and deterministic chaos tests.
+- [x] Add the Living Room (dimmable light, AC, blind, and room thermostat) plus a shared connecting `door_sensor` (`'open' | 'closed'`) between Bedroom and Living Room.
+- [x] Couple Bedroom and Living Room temperatures in the thermal model so an open connecting door bleeds heat between rooms proportionally to their temperature difference.
+- [x] Expand the 3D diorama in `web/src/scene/` to render both adjacent rooms and the clickable connecting door with smooth camera tweening driven by `activeRoomId`, and add room switching in `web/src/panel/` synced via `HomeStateProvider` without breaking `panel/` ↔ `scene/` isolation.
+- [x] Cover multi-room device updates, door-coupled thermal invariants, and concurrent cross-room mutations with automated and deterministic chaos tests.
 
 ### Slice 10 — Atomic Scenes, Built-In Hysteresis Rules, Activity Log & Live Energy Tracking
 - [ ] Add built-in quick scenes (`Sleep`, `Away`, `Home`) executed via `POST /api/scenes/:id/apply` inside a single SQLite transaction and broadcast as one SSE revision so the 3D diorama transitions every device together without intermediate flickers.

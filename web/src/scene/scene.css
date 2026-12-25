@@ -167,3 +167,47 @@
   border-color: rgba(125, 211, 252, 0.55);
   color: #bae6fd;
 }
+
+.scene-chip--door-open {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+.scene-overlay__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.scene-room-switcher {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+
+.scene-room-btn {
+  border: none;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.scene-room-btn:hover {
+  color: #ffffff;
+}
+
+.scene-room-btn--active {
+  background: #f8fafc;
+  color: #0f172a;
+}

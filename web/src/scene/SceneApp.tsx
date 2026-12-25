@@ -3,11 +3,16 @@ import {
   BEDROOM_AC_ID,
   BEDROOM_BLIND_ID,
   BEDROOM_LIGHT_ID,
-  BEDROOM_ROOM_ID,
+  CONNECTING_DOOR_ID,
+  LIVING_AC_ID,
+  LIVING_BLIND_ID,
+  LIVING_LIGHT_ID,
+  LIVING_ROOM_ID,
   formatSimClock,
   type AcDevice,
   type BlindDevice,
   type DimmableLightDevice,
+  type DoorSensorDevice,
   type HomeState,
 } from '@smart-home/shared';
 import { useHomeState } from '../api/useHomeState';
@@ -19,7 +24,10 @@ export interface SceneAppProps {
   embedded?: boolean;
 }
 
-function toBedroomSceneState(state: HomeState): BedroomSceneState | null {
+function toSceneState(
+  state: HomeState,
+  activeRoomId: string,
+): BedroomSceneState | null {
   const light = state.devices.find(
     (d): d is DimmableLightDevice =>
       d.id === BEDROOM_LIGHT_ID && d.type === 'light_dimmable',
@@ -31,25 +39,57 @@ function toBedroomSceneState(state: HomeState): BedroomSceneState | null {
     (d): d is BlindDevice => d.id === BEDROOM_BLIND_ID && d.type === 'blind',
   );
   if (!light || !ac || !blind) return null;
+
+  const livingLight = state.devices.find(
+    (d): d is DimmableLightDevice =>
+      d.id === LIVING_LIGHT_ID && d.type === 'light_dimmable',
+  );
+  const livingAc = state.devices.find(
+    (d): d is AcDevice => d.id === LIVING_AC_ID && d.type === 'ac',
+  );
+  const livingBlind = state.devices.find(
+    (d): d is BlindDevice => d.id === LIVING_BLIND_ID && d.type === 'blind',
+  );
+  const door = state.devices.find(
+    (d): d is DoorSensorDevice =>
+      d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
+  );
+
   return {
     lightOn: light.on,
     lightBrightness: light.brightness,
     acOn: ac.on,
     blindState: blind.state,
     simTimeMin: state.sim.simTimeMin,
+    livingLightOn: livingLight?.on ?? false,
+    livingLightBrightness: livingLight?.brightness ?? 100,
+    livingAcOn: livingAc?.on ?? false,
+    livingBlindState: livingBlind?.state ?? 'open',
+    doorState: door?.state ?? 'closed',
+    activeRoomId,
   };
 }
 
 export function SceneApp({ embedded = false }: SceneAppProps = {}) {
-  const { state, connection, error, updateDevice, dismissError } = useHomeState();
+  const {
+    state,
+    connection,
+    error,
+    activeRoomId,
+    setActiveRoomId,
+    updateDevice,
+    dismissError,
+  } = useHomeState();
   const mountRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<BedroomViewport | null>(null);
   const stateRef = useRef<HomeState | null>(null);
+  const activeRoomIdRef = useRef(activeRoomId);
   const updateDeviceRef = useRef(updateDevice);
   const hasSnappedRef = useRef(false);
   const [renderError, setRenderError] = useState<string | null>(null);
 
   stateRef.current = state;
+  activeRoomIdRef.current = activeRoomId;
   updateDeviceRef.current = updateDevice;
 
   useEffect(() => {
@@ -59,29 +99,43 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
     const handleDeviceClick = (device: InteractiveDevice) => {
       const current = stateRef.current;
       if (!current) return;
-      if (device === 'light') {
+      if (device === 'light' || device === 'living-light') {
+        const targetId =
+          device === 'light' ? BEDROOM_LIGHT_ID : LIVING_LIGHT_ID;
         const light = current.devices.find(
           (d): d is DimmableLightDevice =>
-            d.id === BEDROOM_LIGHT_ID && d.type === 'light_dimmable',
+            d.id === targetId && d.type === 'light_dimmable',
         );
         if (light) {
           void updateDeviceRef.current(light.id, { on: !light.on });
         }
-      } else if (device === 'ac') {
+      } else if (device === 'ac' || device === 'living-ac') {
+        const targetId = device === 'ac' ? BEDROOM_AC_ID : LIVING_AC_ID;
         const ac = current.devices.find(
-          (d): d is AcDevice => d.id === BEDROOM_AC_ID && d.type === 'ac',
+          (d): d is AcDevice => d.id === targetId && d.type === 'ac',
         );
         if (ac) {
           void updateDeviceRef.current(ac.id, { on: !ac.on });
         }
-      } else if (device === 'blind') {
+      } else if (device === 'blind' || device === 'living-blind') {
+        const targetId =
+          device === 'blind' ? BEDROOM_BLIND_ID : LIVING_BLIND_ID;
         const blind = current.devices.find(
-          (d): d is BlindDevice =>
-            d.id === BEDROOM_BLIND_ID && d.type === 'blind',
+          (d): d is BlindDevice => d.id === targetId && d.type === 'blind',
         );
         if (blind) {
           void updateDeviceRef.current(blind.id, {
             state: blind.state === 'open' ? 'closed' : 'open',
+          });
+        }
+      } else if (device === 'door') {
+        const door = current.devices.find(
+          (d): d is DoorSensorDevice =>
+            d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
+        );
+        if (door) {
+          void updateDeviceRef.current(door.id, {
+            state: door.state === 'open' ? 'closed' : 'open',
           });
         }
       }
@@ -93,11 +147,13 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
       });
       viewportRef.current = viewport;
       const initialSceneState = stateRef.current
-        ? toBedroomSceneState(stateRef.current)
+        ? toSceneState(stateRef.current, activeRoomIdRef.current)
         : null;
       if (initialSceneState) {
         viewport.applyState(initialSceneState);
         hasSnappedRef.current = true;
+      } else {
+        viewport.setActiveRoom(activeRoomIdRef.current, { immediate: true });
       }
       return () => {
         hasSnappedRef.current = false;
@@ -114,7 +170,7 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
 
   useEffect(() => {
     if (!state || !viewportRef.current) return;
-    const sceneState = toBedroomSceneState(state);
+    const sceneState = toSceneState(state, activeRoomId);
     if (!sceneState) return;
     if (!hasSnappedRef.current) {
       viewportRef.current.applyState(sceneState);
@@ -122,18 +178,28 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
     } else {
       viewportRef.current.setTargetState(sceneState);
     }
-  }, [state]);
+  }, [state, activeRoomId]);
 
-  const bedroom = state?.rooms.find((r) => r.id === BEDROOM_ROOM_ID) ?? null;
+  const activeRoom =
+    state?.rooms.find((r) => r.id === activeRoomId) ?? state?.rooms[0] ?? null;
+  const isLiving = activeRoom?.id === LIVING_ROOM_ID;
   const light = state?.devices.find(
     (d): d is DimmableLightDevice =>
-      d.id === BEDROOM_LIGHT_ID && d.type === 'light_dimmable',
+      d.id === (isLiving ? LIVING_LIGHT_ID : BEDROOM_LIGHT_ID) &&
+      d.type === 'light_dimmable',
   );
   const ac = state?.devices.find(
-    (d): d is AcDevice => d.id === BEDROOM_AC_ID && d.type === 'ac',
+    (d): d is AcDevice =>
+      d.id === (isLiving ? LIVING_AC_ID : BEDROOM_AC_ID) && d.type === 'ac',
   );
   const blind = state?.devices.find(
-    (d): d is BlindDevice => d.id === BEDROOM_BLIND_ID && d.type === 'blind',
+    (d): d is BlindDevice =>
+      d.id === (isLiving ? LIVING_BLIND_ID : BEDROOM_BLIND_ID) &&
+      d.type === 'blind',
+  );
+  const door = state?.devices.find(
+    (d): d is DoorSensorDevice =>
+      d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
   );
 
   const statusLabel =
@@ -149,24 +215,44 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
         ref={mountRef}
         className="scene-viewport"
         role="img"
-        aria-label="Interactive 3D bedroom diorama with clickable room light, air conditioner, and window blind"
+        aria-label="Interactive 3D smart home diorama with Bedroom, Living Room, clickable devices, and connecting door"
       />
       <header className="scene-overlay">
         <div className="scene-overlay__top">
           <div>
-            <h1 className="scene-title">Bedroom Diorama</h1>
+            <h1 className="scene-title">
+              {activeRoom ? `${activeRoom.name} Diorama` : 'Smart Home Diorama'}
+            </h1>
             <p className="scene-subtitle">
-              Click the light, AC, or blind in 3D to toggle
+              Click lights, AC, blinds, or the connecting door in 3D
             </p>
           </div>
-          <span
-            className={`scene-status scene-status--${connection}`}
-            role="status"
-            aria-live="polite"
-          >
-            <span className="scene-status-dot" />
-            {statusLabel}
-          </span>
+          <div className="scene-overlay__actions">
+            {state && state.rooms.length > 1 && (
+              <div className="scene-room-switcher" role="tablist" aria-label="Rooms">
+                {state.rooms.map((room) => (
+                  <button
+                    key={room.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={room.id === activeRoomId}
+                    className={`scene-room-btn ${room.id === activeRoomId ? 'scene-room-btn--active' : ''}`}
+                    onClick={() => setActiveRoomId(room.id)}
+                  >
+                    {room.name}
+                  </button>
+                ))}
+              </div>
+            )}
+            <span
+              className={`scene-status scene-status--${connection}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="scene-status-dot" />
+              {statusLabel}
+            </span>
+          </div>
         </div>
 
         {error && (
@@ -187,8 +273,8 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
           </div>
         )}
 
-        {state && bedroom && light && ac && blind && (
-          <ul className="scene-chips" aria-label="Live bedroom state">
+        {state && activeRoom && light && ac && blind && (
+          <ul className="scene-chips" aria-label={`Live ${activeRoom.name} state`}>
             <li className={`scene-chip ${light.on ? 'scene-chip--light-on' : ''}`}>
               <span className="scene-chip__label">{light.label}</span>
               <strong>{light.on ? `On · ${light.brightness}%` : 'Off'}</strong>
@@ -203,9 +289,15 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
               <span className="scene-chip__label">{blind.label}</span>
               <strong>{blind.state === 'open' ? 'Open' : 'Closed'}</strong>
             </li>
+            {door && (
+              <li className={`scene-chip ${door.state === 'open' ? 'scene-chip--door-open' : ''}`}>
+                <span className="scene-chip__label">Door</span>
+                <strong>{door.state === 'open' ? 'Open' : 'Closed'}</strong>
+              </li>
+            )}
             <li className="scene-chip">
-              <span className="scene-chip__label">Room</span>
-              <strong>{bedroom.roomTempC.toFixed(1)}°C</strong>
+              <span className="scene-chip__label">{activeRoom.name}</span>
+              <strong>{activeRoom.roomTempC.toFixed(1)}°C</strong>
             </li>
             <li className="scene-chip">
               <span className="scene-chip__label">Clock</span>

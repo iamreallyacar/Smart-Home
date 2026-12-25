@@ -319,3 +319,153 @@ describe('V2 Slice 7 — 3D bedroom diorama visual state & dimmer intensity', ()
     }
   });
 });
+
+describe('Slice 9 — Living Room, clickable connecting door & camera tweening', () => {
+  it('updates Living Room devices, swings the connecting door, and tweens camera between rooms', () => {
+    const diorama = buildBedroomDiorama();
+    try {
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        livingLightOn: false,
+        livingLightBrightness: 100,
+        livingAcOn: false,
+        livingBlindState: 'open',
+        doorState: 'closed',
+        activeRoomId: 'bedroom',
+      });
+      const initial = diorama.readVisuals();
+      assert.equal(initial.doorAngleRad, 0);
+      assert.equal(initial.livingCeilingLightIntensity, 0);
+      assert.ok(initial.livingAcLedEmissiveIntensity < 0.2);
+      assert.ok(initial.livingBlindCoverageFraction <= 0.15);
+      assert.equal(diorama.getActiveRoom(), 'bedroom');
+
+      // Apply open door + active Living Room devices
+      diorama.setTargetState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        livingLightOn: true,
+        livingLightBrightness: 75,
+        livingAcOn: true,
+        livingBlindState: 'closed',
+        doorState: 'open',
+        activeRoomId: 'living-room',
+      });
+      assert.equal(diorama.getActiveRoom(), 'living-room');
+
+      // First step moves smoothly partway (tweening, not snapping)
+      const keepGoing = diorama.stepAnimation(0.05);
+      assert.equal(keepGoing, true);
+      const mid = diorama.readVisuals();
+      assert.ok(mid.cameraTargetX > initial.cameraTargetX);
+      assert.ok(mid.doorAngleRad < 0);
+      assert.ok(mid.livingCeilingLightIntensity > 0);
+      assert.ok(mid.livingBlindCoverageFraction > initial.livingBlindCoverageFraction);
+
+      // Settle animation
+      let more = true;
+      for (let i = 0; i < 80 && more; i++) {
+        more = diorama.stepAnimation(0.05);
+      }
+      assert.equal(more, false);
+      const settled = diorama.readVisuals();
+      assert.ok(settled.cameraTargetX > 7.0);
+      assert.ok(settled.doorAngleRad < -1.0);
+      assert.ok(settled.livingCeilingLightIntensity > 20);
+      assert.ok(settled.livingAcLedEmissiveIntensity > 1.0);
+      assert.ok(settled.livingBlindCoverageFraction >= 0.99);
+    } finally {
+      diorama.dispose();
+    }
+  });
+
+  it('picks the connecting door and Living Room devices via raycasting', () => {
+    const diorama = buildBedroomDiorama();
+    try {
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        doorState: 'closed',
+        activeRoomId: 'bedroom',
+      });
+      const projectCenter = (name: string) => {
+        diorama.scene.updateMatrixWorld(true);
+        diorama.camera.updateMatrixWorld(true);
+        const obj = diorama.scene.getObjectByName(name);
+        assert.ok(obj, `expected scene object "${name}"`);
+        const center = new THREE.Box3().setFromObject(obj).getCenter(new THREE.Vector3());
+        center.project(diorama.camera);
+        return { x: center.x, y: center.y };
+      };
+
+      const doorPt = projectCenter('connecting-door-panel');
+      assert.equal(diorama.pickDevice(doorPt.x, doorPt.y), 'door');
+
+      // Switch camera to Living Room and pick living-room devices
+      diorama.setActiveRoom('living-room', { immediate: true });
+      const livingLightPt = projectCenter('living-light-bulb');
+      assert.equal(diorama.pickDevice(livingLightPt.x, livingLightPt.y), 'living-light');
+
+      const livingAcPt = projectCenter('living-air-conditioner');
+      assert.equal(diorama.pickDevice(livingAcPt.x, livingAcPt.y), 'living-ac');
+    } finally {
+      diorama.dispose();
+    }
+  });
+
+  it('shows a flush sunlight ray from the Living Room window tied to its own blind state and sim clock', () => {
+    const diorama = buildBedroomDiorama();
+    try {
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        livingBlindState: 'open',
+        simTimeMin: 12 * 60,
+      });
+      const openNoon = diorama.readVisuals();
+      assert.equal(openNoon.lightShaftOpacity, 0);
+      assert.ok(openNoon.livingLightShaftOpacity > 0.1);
+
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        livingBlindState: 'closed',
+        simTimeMin: 12 * 60,
+      });
+      assert.equal(diorama.readVisuals().livingLightShaftOpacity, 0);
+
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        livingBlindState: 'open',
+        simTimeMin: 0,
+      });
+      assert.equal(diorama.readVisuals().livingLightShaftOpacity, 0);
+
+      diorama.scene.updateMatrixWorld(true);
+      const beam = diorama.scene.getObjectByName('living-window-light-beam');
+      const patch = diorama.scene.getObjectByName('living-window-light-patch');
+      assert.ok(beam && patch, 'expected living-window-light-beam and living-window-light-patch');
+      const beamBox = new THREE.Box3().setFromObject(beam);
+      const patchBox = new THREE.Box3().setFromObject(patch);
+      assert.ok(Math.abs(beamBox.min.y - patchBox.min.y) < 0.001);
+      assert.ok(Math.abs(beamBox.max.z - patchBox.max.z) < 0.001);
+      assert.ok(Math.abs(beamBox.max.x - patchBox.max.x) < 0.001);
+    } finally {
+      diorama.dispose();
+    }
+  });
+});
