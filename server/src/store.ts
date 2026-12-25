@@ -66,6 +66,8 @@ import {
 } from '@smart-home/shared';
 
 export const TELEMETRY_MIGRATION_VERSION = 3;
+export const INDEX_MIGRATION_VERSION = 4;
+export const DEFAULT_MAX_SESSIONS = 500;
 
 export interface PersistedHomeDocument {
   schemaVersion: number;
@@ -251,9 +253,18 @@ function advanceEnergyState(
   deltaSimMinutes: number,
 ): EnergyState {
   const { totalWatts, roomWatts } = computePowerSnapshot(rooms, devices);
+  const safeDelta = Math.max(0, deltaSimMinutes);
+  const prevSimTimeMin = Math.max(0, nextSimTimeMin - safeDelta);
   const nextDayIndex = Math.floor(Math.max(0, nextSimTimeMin) / MINUTES_PER_DAY);
   const rolledOver = nextDayIndex > current.dayIndex;
-  const deltaHours = Math.max(0, deltaSimMinutes) / 60;
+
+  // When crossing midnight, only the portion after midnight belongs to the new day.
+  let effectiveMinutesForNewDay = safeDelta;
+  if (rolledOver) {
+    const midnightMin = nextDayIndex * MINUTES_PER_DAY;
+    effectiveMinutesForNewDay = Math.max(0, nextSimTimeMin - Math.max(prevSimTimeMin, midnightMin));
+  }
+  const deltaHours = effectiveMinutesForNewDay / 60;
 
   const roomDailyKwh: Record<string, number> = {};
   let dailyKwh = 0;
@@ -796,7 +807,9 @@ export class HomeStateStore {
   private readonly sessionTtlMs: number;
   private readonly simMinutesPerTick: number;
   private readonly maxTelemetrySamples: number;
+  private readonly maxSessions: number;
   private readonly legacySimplePhysics: boolean;
+  private isClosed = false;
 
   // Cached prepared statements initialized once after schema migration
   private readonly stmtSelectSession: StatementSync;
@@ -820,6 +833,7 @@ export class HomeStateStore {
       sessionTtlMs?: number;
       simMinutesPerTick?: number;
       maxTelemetrySamples?: number;
+      maxSessions?: number;
       legacySimplePhysics?: boolean;
     },
   ) {
@@ -830,6 +844,7 @@ export class HomeStateStore {
       options?.simMinutesPerTick ?? DEFAULT_SIM_MINUTES_PER_TICK;
     this.maxTelemetrySamples =
       options?.maxTelemetrySamples ?? DEFAULT_MAX_TELEMETRY_SAMPLES;
+    this.maxSessions = options?.maxSessions ?? DEFAULT_MAX_SESSIONS;
     this.legacySimplePhysics = options?.legacySimplePhysics ?? false;
 
     if (dbPath !== ':memory:') {
@@ -898,7 +913,10 @@ export class HomeStateStore {
       `DELETE FROM telemetry_samples WHERE session_id = ?`,
     );
     this.stmtSelectTelemetryRooms = this.db.prepare(
-      `SELECT DISTINCT session_id, room_id FROM telemetry_samples`,
+      `SELECT session_id, room_id
+       FROM telemetry_samples
+       GROUP BY session_id, room_id
+       HAVING COUNT(*) > ?`,
     );
 
     // Ensure default session is initialized immediately on startup
@@ -1038,6 +1056,28 @@ export class HomeStateStore {
         throw err;
       }
     }
+
+    if (!applied.has(INDEX_MIGRATION_VERSION)) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_home_sessions_last_seen_at
+          ON home_sessions (last_seen_at);
+        `);
+
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+             VALUES (?, ?)`,
+          )
+          .run(INDEX_MIGRATION_VERSION, now);
+
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   private ensureSession(
@@ -1060,12 +1100,57 @@ export class HomeStateStore {
 
     let state: HomeState;
     if (row) {
-      const parsed = JSON.parse(row.state_json) as PersistedHomeDocument;
-      state = hydrateHomeState(parsed, this.ambientTempC, nowMs);
-      if (touch) {
-        this.stmtTouchSession.run(nowMs, sessionId);
+      let parsed: PersistedHomeDocument | null = null;
+      try {
+        const raw = JSON.parse(row.state_json) as unknown;
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          Array.isArray((raw as PersistedHomeDocument).rooms) &&
+          Array.isArray((raw as PersistedHomeDocument).devices)
+        ) {
+          parsed = raw as PersistedHomeDocument;
+        }
+      } catch {
+        parsed = null;
+      }
+
+      if (parsed) {
+        state = hydrateHomeState(parsed, this.ambientTempC, nowMs);
+        if (touch) {
+          this.stmtTouchSession.run(nowMs, sessionId);
+        }
+      } else {
+        // Reset corrupt persisted session document safely
+        console.warn(`[store] Resetting corrupt session document for "${sessionId}".`);
+        const doc = createDefaultPersistedHome(this.ambientTempC);
+        this.stmtUpdateSession.run(
+          HOME_SCHEMA_VERSION,
+          JSON.stringify(doc),
+          nowMs,
+          sessionId,
+        );
+        state = hydrateHomeState(doc, this.ambientTempC, nowMs);
       }
     } else {
+      // Enforce maxSessions cap by evicting oldest idle non-default session
+      if (this.sessions.size >= this.maxSessions && sessionId !== DEFAULT_SESSION_ID) {
+        let oldestId: string | undefined;
+        let oldestSeen = Infinity;
+        for (const [id, s] of this.sessions.entries()) {
+          if (id === DEFAULT_SESSION_ID) continue;
+          if (s.lastSeenAt < oldestSeen) {
+            oldestSeen = s.lastSeenAt;
+            oldestId = id;
+          }
+        }
+        if (oldestId) {
+          this.stmtDeleteSessionTelemetry.run(oldestId);
+          this.stmtDeleteSession.run(oldestId);
+          this.sessions.delete(oldestId);
+        }
+      }
+
       const doc = createDefaultPersistedHome(this.ambientTempC);
       this.stmtInsertSession.run(
         sessionId,
@@ -1135,14 +1220,16 @@ export class HomeStateStore {
     roomId: string = BEDROOM_ROOM_ID,
     sessionId: string = DEFAULT_SESSION_ID,
   ): GetHistoryResult {
-    const entry = this.ensureSession(sessionId, Date.now(), true);
-    if (!entry.state.rooms.some((r) => r.id === roomId)) {
+    const defaultRooms = createDefaultPersistedHome(this.ambientTempC).rooms;
+    if (!defaultRooms.some((r) => r.id === roomId)) {
       return {
         ok: false,
         status: 404,
         error: `Unknown room: "${roomId}".`,
       };
     }
+
+    this.ensureSession(sessionId, Date.now(), true);
 
     const rows = this.stmtSelectHistory.all(
       sessionId,
@@ -1210,9 +1297,15 @@ export class HomeStateStore {
       updatedAt: new Date(nowMs).toISOString(),
     };
 
+    const persisted = toPersistedDocument(next);
+    this.stmtUpdateSession.run(
+      HOME_SCHEMA_VERSION,
+      JSON.stringify(persisted),
+      nowMs,
+      sessionId,
+    );
     entry.state = next;
     entry.lastSeenAt = nowMs;
-    this.checkpointSession(sessionId);
     return { ok: true, state: cloneHomeState(next) };
   }
 
@@ -1226,6 +1319,25 @@ export class HomeStateStore {
     body: unknown,
     sessionId: string = DEFAULT_SESSION_ID,
   ): UpdateDeviceResult {
+    const defaultDevice = createDefaultPersistedHome(this.ambientTempC).devices.find(
+      (d) => d.id === deviceId,
+    );
+    if (!defaultDevice) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Unknown device: "${deviceId}".`,
+      };
+    }
+    const preValidation = validateDevicePatch(defaultDevice, body);
+    if (!preValidation.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: preValidation.error,
+      };
+    }
+
     const nowMs = Date.now();
     const entry = this.ensureSession(sessionId, nowMs, false);
     const deviceIndex = entry.state.devices.findIndex((d) => d.id === deviceId);
@@ -1238,16 +1350,7 @@ export class HomeStateStore {
     }
 
     const currentDevice = entry.state.devices[deviceIndex]!;
-    const validation = validateDevicePatch(currentDevice, body);
-    if (!validation.ok) {
-      return {
-        ok: false,
-        status: 400,
-        error: validation.error,
-      };
-    }
-
-    const updatedDevice = applyPatchToDevice(currentDevice, validation.patch);
+    const updatedDevice = applyPatchToDevice(currentDevice, preValidation.patch);
     const nextDevices = entry.state.devices.map((device, index) =>
       index === deviceIndex ? updatedDevice : cloneDevice(device),
     );
@@ -1255,12 +1358,13 @@ export class HomeStateStore {
     const nextOverrides = entry.state.overrides
       .filter((o) => o.untilSimTimeMin > entry.state.sim.simTimeMin)
       .map((o) => ({ ...o }));
+    let nextActivityLog = entry.state.activityLog.map((e) => ({ ...e }));
     const governedRuleId = ruleIdForDevice(currentDevice);
     if (governedRuleId) {
-      const ruleEnabled = entry.state.rules.some(
+      const governedRule = entry.state.rules.find(
         (r) => r.id === governedRuleId && r.enabled,
       );
-      if (ruleEnabled) {
+      if (governedRule) {
         const filtered = nextOverrides.filter((o) => o.deviceId !== deviceId);
         filtered.push({
           deviceId,
@@ -1270,6 +1374,12 @@ export class HomeStateStore {
         });
         nextOverrides.length = 0;
         nextOverrides.push(...filtered);
+        nextActivityLog = appendActivityLog(nextActivityLog, {
+          simTimeMin: entry.state.sim.simTimeMin,
+          source: 'user',
+          ruleId: governedRuleId,
+          summary: `Manual override on ${currentDevice.label} paused "${governedRule.name}" for ${MANUAL_OVERRIDE_COOLDOWN_SIM_MIN}m`,
+        });
       }
     }
 
@@ -1287,15 +1397,21 @@ export class HomeStateStore {
       sim: { ...entry.state.sim },
       rules: entry.state.rules.map((r) => ({ ...r })),
       overrides: nextOverrides,
-      activityLog: entry.state.activityLog.map((e) => ({ ...e })),
+      activityLog: nextActivityLog,
       energy: nextEnergy,
       revision: entry.state.revision + 1,
       updatedAt: new Date(nowMs).toISOString(),
     };
 
+    const persisted = toPersistedDocument(next);
+    this.stmtUpdateSession.run(
+      HOME_SCHEMA_VERSION,
+      JSON.stringify(persisted),
+      nowMs,
+      sessionId,
+    );
     entry.state = next;
     entry.lastSeenAt = nowMs;
-    this.checkpointSession(sessionId);
     return { ok: true, state: cloneHomeState(next) };
   }
 
@@ -1400,10 +1516,8 @@ export class HomeStateStore {
     body: unknown,
     sessionId: string = DEFAULT_SESSION_ID,
   ): UpdateRuleResult {
-    const nowMs = Date.now();
-    const entry = this.ensureSession(sessionId, nowMs, false);
-    const ruleIndex = entry.state.rules.findIndex((r) => r.id === ruleId);
-    if (ruleIndex === -1) {
+    const defaultRules = createDefaultRules();
+    if (!defaultRules.some((r) => r.id === ruleId)) {
       return {
         ok: false,
         status: 404,
@@ -1417,6 +1531,17 @@ export class HomeStateStore {
         ok: false,
         status: 400,
         error: validation.error,
+      };
+    }
+
+    const nowMs = Date.now();
+    const entry = this.ensureSession(sessionId, nowMs, false);
+    const ruleIndex = entry.state.rules.findIndex((r) => r.id === ruleId);
+    if (ruleIndex === -1) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Unknown rule: "${ruleId}".`,
       };
     }
 
@@ -1457,9 +1582,15 @@ export class HomeStateStore {
       updatedAt: new Date(nowMs).toISOString(),
     };
 
+    const persisted = toPersistedDocument(next);
+    this.stmtUpdateSession.run(
+      HOME_SCHEMA_VERSION,
+      JSON.stringify(persisted),
+      nowMs,
+      sessionId,
+    );
     entry.state = next;
     entry.lastSeenAt = nowMs;
-    this.checkpointSession(sessionId);
     return { ok: true, state: cloneHomeState(next) };
   }
 
@@ -1627,15 +1758,18 @@ export class HomeStateStore {
       return cloneDevice(device);
     });
 
-    const nextEnergy = advanceEnergyState(
+    // Accrue kWh from the pre-rule devices that actually ran during this interval,
+    // then refresh live wattage to reflect any automation transitions.
+    const accruedEnergy = advanceEnergyState(
       entry.state.energy,
       nextRooms,
-      nextDevices,
+      entry.state.devices,
       nextSimTimeMin,
       deltaSimMinutes,
     );
+    const nextEnergy = refreshPowerWatts(accruedEnergy, nextRooms, nextDevices);
 
-    entry.state = {
+    const nextState: HomeState = {
       ...entry.state,
       rooms: nextRooms,
       devices: nextDevices,
@@ -1648,17 +1782,31 @@ export class HomeStateStore {
       updatedAt: new Date(nowMs).toISOString(),
     };
 
-    for (const room of entry.state.rooms) {
-      this.recordTelemetrySample(
+    const persisted = toPersistedDocument(nextState);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const room of nextState.rooms) {
+        this.recordTelemetrySample(
+          sessionId,
+          room.id,
+          nextSimTimeMin,
+          room.roomTempC,
+          nextOutdoorTempC,
+        );
+      }
+      this.stmtUpdateSession.run(
+        HOME_SCHEMA_VERSION,
+        JSON.stringify(persisted),
+        entry.lastSeenAt,
         sessionId,
-        room.id,
-        nextSimTimeMin,
-        room.roomTempC,
-        nextOutdoorTempC,
       );
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
-    this.checkpointSession(sessionId);
 
+    entry.state = nextState;
     return { changed: true, state: cloneHomeState(entry.state) };
   }
 
@@ -1686,6 +1834,30 @@ export class HomeStateStore {
 
   touchSession(sessionId: string, nowMs: number = Date.now()): void {
     this.ensureSession(sessionId, nowMs, true);
+  }
+
+  touchExistingSession(sessionId: string, nowMs: number = Date.now()): boolean {
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      existing.lastSeenAt = nowMs;
+      this.stmtTouchSession.run(nowMs, sessionId);
+      return true;
+    }
+    if (this.hasSessionInDb(sessionId)) {
+      this.stmtTouchSession.run(nowMs, sessionId);
+      return true;
+    }
+    return false;
+  }
+
+  ping(): boolean {
+    if (this.isClosed) return false;
+    try {
+      this.db.prepare('SELECT 1').get();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   pruneIdleSessions(
@@ -1729,8 +1901,10 @@ export class HomeStateStore {
       }
     }
 
-    // Enforce per-session, per-room telemetry retention cap during prune sweeps
-    const roomsWithTelemetry = this.stmtSelectTelemetryRooms.all() as Array<{
+    // Enforce per-session, per-room telemetry retention cap only for over-cap groups
+    const roomsWithTelemetry = this.stmtSelectTelemetryRooms.all(
+      this.maxTelemetrySamples,
+    ) as Array<{
       session_id: string;
       room_id: string;
     }>;
@@ -1748,6 +1922,8 @@ export class HomeStateStore {
   }
 
   close(): void {
+    if (this.isClosed) return;
+    this.isClosed = true;
     this.checkpointAllSessions();
     this.db.close();
   }

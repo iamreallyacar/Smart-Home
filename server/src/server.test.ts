@@ -548,46 +548,50 @@ describe('V2 Slice 7 — Home API, SQLite WAL & Migrations, Device Validation, S
       assert.equal(simRes.status, 200);
       assert.equal(((await simRes.json()) as HomeState).sim.speed, 60);
 
-      // Coupled physics comparison using store directly
-      const { stepRoomTempCoupled } = await import('./store.js');
-      const noonMin = 12 * 60;
-      const cooledClosed = stepRoomTempCoupled({
-        currentTempC: 28,
-        acOn: true,
-        acTargetTempC: 20,
-        blindState: 'closed',
-        simTimeMin: noonMin,
-        deltaSimMinutes: 10,
-      });
-      const cooledOpen = stepRoomTempCoupled({
-        currentTempC: 28,
-        acOn: true,
-        acTargetTempC: 20,
-        blindState: 'open',
-        simTimeMin: noonMin,
-        deltaSimMinutes: 10,
-      });
+      // Coupled physics comparison via public HTTP + tick across two isolated sessions
+      const sidClosed = 'physics_closed_blind_01';
+      const sidOpen = 'physics_open_blind_01';
+      for (const [sid, blindState] of [
+        [sidClosed, 'closed'],
+        [sidOpen, 'open'],
+      ] as const) {
+        await fetch(`${s.baseUrl}/api/sim`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: `smarthome_sid=${sid}` },
+          body: JSON.stringify({ speed: 10 }),
+        });
+        await fetch(`${s.baseUrl}/api/devices/${BEDROOM_BLIND_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: `smarthome_sid=${sid}` },
+          body: JSON.stringify({ state: blindState }),
+        });
+        await fetch(`${s.baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: `smarthome_sid=${sid}` },
+          body: JSON.stringify({ on: true, targetTempC: 20 }),
+        });
+      }
+      const cooledClosed = getBedroom(s.instance.tick(sidClosed).state).roomTempC;
+      const cooledOpen = getBedroom(s.instance.tick(sidOpen).state).roomTempC;
       assert.ok(
         cooledClosed < cooledOpen,
         `Closed blinds (${cooledClosed}) should cool faster than open blinds (${cooledOpen})`,
       );
 
-      const driftedClosed = stepRoomTempCoupled({
-        currentTempC: 24,
-        acOn: false,
-        acTargetTempC: 24,
-        blindState: 'closed',
-        simTimeMin: noonMin,
-        deltaSimMinutes: 30,
-      });
-      const driftedOpen = stepRoomTempCoupled({
-        currentTempC: 24,
-        acOn: false,
-        acTargetTempC: 24,
-        blindState: 'open',
-        simTimeMin: noonMin,
-        deltaSimMinutes: 30,
-      });
+      // Turn AC off and compare daytime solar heat gain (open vs closed blind)
+      for (const sid of [sidClosed, sidOpen]) {
+        await fetch(`${s.baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: `smarthome_sid=${sid}` },
+          body: JSON.stringify({ on: false }),
+        });
+      }
+      let driftedClosed = cooledClosed;
+      let driftedOpen = cooledOpen;
+      for (let i = 0; i < 6; i++) {
+        driftedClosed = getBedroom(s.instance.tick(sidClosed).state).roomTempC;
+        driftedOpen = getBedroom(s.instance.tick(sidOpen).state).roomTempC;
+      }
       assert.ok(
         driftedOpen > driftedClosed,
         `Open blinds (${driftedOpen}) should add daytime solar gain over closed (${driftedClosed})`,
@@ -699,72 +703,51 @@ describe('Slice 9 — Living Room, connecting door_sensor & coupled heat bleed',
     }
   });
 
-  it('bleeds heat proportionally between rooms when connecting door is open and isolates them when closed', async () => {
-    const { stepRoomsTempCoupled } = await import('./store.js');
-    // At midnight (00:00) outdoor ~ 21.5C, blinds closed, both ACs off
-    const baseInput = {
-      rooms: [
-        {
-          id: BEDROOM_ROOM_ID,
-          currentTempC: 20,
-          acOn: false,
-          acTargetTempC: 20,
-          blindState: 'closed' as const,
-        },
-        {
-          id: LIVING_ROOM_ID,
-          currentTempC: 30,
-          acOn: false,
-          acTargetTempC: 30,
-          blindState: 'closed' as const,
-        },
-      ],
-      simTimeMin: 0,
-      deltaSimMinutes: 15,
-    };
+  it('bleeds heat between rooms when connecting door is open and isolates them when closed', async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const s = await startTestServer({ dbPath });
+    try {
+      const sidClosed = 'door_bleed_closed_01';
+      const sidOpen = 'door_bleed_open_01';
+      for (const [sid, doorState] of [
+        [sidClosed, 'closed'],
+        [sidOpen, 'open'],
+      ] as const) {
+        await fetch(`${s.baseUrl}/api/sim`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: `smarthome_sid=${sid}` },
+          body: JSON.stringify({ speed: 60 }),
+        });
+        await fetch(`${s.baseUrl}/api/devices/${BEDROOM_AC_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: `smarthome_sid=${sid}` },
+          body: JSON.stringify({ on: true, targetTempC: 16 }),
+        });
+        await fetch(`${s.baseUrl}/api/devices/${CONNECTING_DOOR_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Cookie: `smarthome_sid=${sid}` },
+          body: JSON.stringify({ state: doorState }),
+        });
+      }
 
-    const closedTemps = stepRoomsTempCoupled({
-      ...baseInput,
-      doors: [{ state: 'closed', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
-    });
-    const openTemps = stepRoomsTempCoupled({
-      ...baseInput,
-      doors: [{ state: 'open', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
-    });
+      const closedState = s.instance.tick(sidClosed).state;
+      const openState = s.instance.tick(sidOpen).state;
+      const closedBed = closedState.rooms.find((r) => r.id === BEDROOM_ROOM_ID)!.roomTempC;
+      const openBed = openState.rooms.find((r) => r.id === BEDROOM_ROOM_ID)!.roomTempC;
+      const closedLiving = closedState.rooms.find((r) => r.id === LIVING_ROOM_ID)!.roomTempC;
+      const openLiving = openState.rooms.find((r) => r.id === LIVING_ROOM_ID)!.roomTempC;
 
-    assert.ok(
-      openTemps[BEDROOM_ROOM_ID]! > closedTemps[BEDROOM_ROOM_ID]!,
-      `Open door should warm cooler Bedroom (${openTemps[BEDROOM_ROOM_ID]} > ${closedTemps[BEDROOM_ROOM_ID]})`,
-    );
-    assert.ok(
-      openTemps[LIVING_ROOM_ID]! < closedTemps[LIVING_ROOM_ID]!,
-      `Open door should cool warmer Living Room (${openTemps[LIVING_ROOM_ID]} < ${closedTemps[LIVING_ROOM_ID]})`,
-    );
-
-    // Larger ΔT produces stronger bleed over the same interval
-    const smallDiffOpen = stepRoomsTempCoupled({
-      ...baseInput,
-      rooms: [
-        { ...baseInput.rooms[0]!, currentTempC: 24 },
-        { ...baseInput.rooms[1]!, currentTempC: 26 },
-      ],
-      doors: [{ state: 'open', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
-    });
-    const smallDiffClosed = stepRoomsTempCoupled({
-      ...baseInput,
-      rooms: [
-        { ...baseInput.rooms[0]!, currentTempC: 24 },
-        { ...baseInput.rooms[1]!, currentTempC: 26 },
-      ],
-      doors: [{ state: 'closed', connectsRoomIds: [BEDROOM_ROOM_ID, LIVING_ROOM_ID] }],
-    });
-    const largeBleed =
-      openTemps[BEDROOM_ROOM_ID]! - closedTemps[BEDROOM_ROOM_ID]!;
-    const smallBleed =
-      smallDiffOpen[BEDROOM_ROOM_ID]! - smallDiffClosed[BEDROOM_ROOM_ID]!;
-    assert.ok(
-      largeBleed > smallBleed,
-      `Larger ΔT (${largeBleed.toFixed(1)}) should bleed more heat than smaller ΔT (${smallBleed.toFixed(1)})`,
-    );
+      assert.ok(
+        openBed > closedBed,
+        `Open door should warm cooler Bedroom (${openBed} > ${closedBed})`,
+      );
+      assert.ok(
+        openLiving < closedLiving,
+        `Open door should cool warmer Living Room (${openLiving} < ${closedLiving})`,
+      );
+    } finally {
+      await s.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -13,6 +13,14 @@ npm run lint
 echo "==> X-Ray (boundary & source check)"
 ./xray
 
+echo "==> Test-Import Boundary (black-box enforcement)"
+if grep -rnE "(from|import\s*\()\s*['\"][^'\"]*/store(\.js|\.ts)?['\"]" server/src/*.test.ts 2>/dev/null; then
+  echo "  FAIL: server tests must not import private store internals (use public HTTP/SSE/createApp boundary)"
+  exit 1
+else
+  echo "  OK: all server tests respect public boundaries"
+fi
+
 echo "==> Build"
 npm run build
 

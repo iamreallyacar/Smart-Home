@@ -15,7 +15,7 @@ const PAD_TOP = 14;
 const PAD_BOTTOM = 28;
 
 export function TelemetryChart({ samples }: TelemetryChartProps) {
-  if (samples.length === 0) {
+  if (!Array.isArray(samples) || samples.length === 0) {
     return (
       <p className="thermostat-note">
         Waiting for temperature telemetry samples...

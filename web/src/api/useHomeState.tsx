@@ -158,6 +158,9 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
         sseConnected = true;
         const shouldReconcile = needsResyncRef.current;
         needsResyncRef.current = false;
+        if (shouldReconcile) {
+          loadedHistoryRoomsRef.current.clear();
+        }
         setStore((prev) =>
           shouldReconcile
             ? reconcileServerSnapshot(prev, nextState)
@@ -182,6 +185,7 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
   }, [appendSamplesFromState]);
 
   useEffect(() => {
+    if (connection === 'disconnected') return;
     if (loadedHistoryRoomsRef.current.has(activeRoomId)) return;
     loadedHistoryRoomsRef.current.add(activeRoomId);
 
@@ -189,7 +193,7 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
       .then((res) => {
         if (!activeRef.current) return;
         setHistoryByRoom((prev) => {
-          const existing = prev[res.roomId] ?? [];
+          const existing = Object.hasOwn(prev, res.roomId) ? prev[res.roomId]! : [];
           if (existing.length === 0) {
             return { ...prev, [res.roomId]: res.samples };
           }
@@ -205,7 +209,7 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
         // Allow retry if initial fetch failed before backend came online
         loadedHistoryRoomsRef.current.delete(activeRoomId);
       });
-  }, [activeRoomId]);
+  }, [activeRoomId, connection]);
 
   const updateDevice = useCallback((deviceId: string, patch: DevicePatch) => {
     const mutationId = nextMutationIdRef.current++;
@@ -327,7 +331,7 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
 
   const projectedState = useMemo(() => projectHomeState(store), [store]);
   const history = useMemo(
-    () => historyByRoom[activeRoomId] ?? [],
+    () => (Object.hasOwn(historyByRoom, activeRoomId) ? historyByRoom[activeRoomId]! : []),
     [historyByRoom, activeRoomId],
   );
 

@@ -41,8 +41,6 @@ export const LIVING_BLIND_ID = 'living-blind';
 
 export const CONNECTING_DOOR_ID = 'connecting-door';
 
-export const ROOM_IDS = [BEDROOM_ROOM_ID, LIVING_ROOM_ID] as const;
-
 export type BlindState = 'open' | 'closed';
 export type DoorState = 'open' | 'closed';
 
@@ -145,8 +143,6 @@ export type Device =
   | AcDevice
   | BlindDevice
   | DoorSensorDevice;
-
-export type DeviceType = Device['type'];
 
 export const SCENE_IDS = ['sleep', 'away', 'home'] as const;
 export type SceneId = (typeof SCENE_IDS)[number];

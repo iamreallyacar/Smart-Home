@@ -12,6 +12,9 @@ import {
 
 export const SESSION_COOKIE_NAME = 'smarthome_sid';
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const MAX_SSE_CLIENTS_PER_SESSION = 20;
+const MAX_SSE_CLIENTS_TOTAL = 200;
+const MAX_SSE_BUFFER_BYTES = 256 * 1024;
 
 export interface CreateAppOptions {
   dbPath?: string;
@@ -120,7 +123,11 @@ function parsePositiveIntEnv(name: string): number | undefined {
 }
 
 export function createApp(options: CreateAppOptions = {}): ServerInstance {
-  const dbPath = options.dbPath ?? process.env.DB_PATH ?? DEFAULT_DB_PATH;
+  const rawDbPath = options.dbPath ?? process.env.DB_PATH ?? DEFAULT_DB_PATH;
+  if (typeof rawDbPath !== 'string' || rawDbPath.trim().length === 0) {
+    throw new Error('DB_PATH must be a non-empty file path or ":memory:".');
+  }
+  const dbPath = rawDbPath;
   const tickIntervalMs = options.tickIntervalMs ?? 1000;
   const keepAliveIntervalMs = options.keepAliveIntervalMs ?? 25000;
   const checkpointIntervalMs = options.checkpointIntervalMs ?? 15_000;
@@ -170,9 +177,22 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     }
   };
 
+  const getTotalSseClients = (): number => {
+    let total = 0;
+    for (const clients of sseClientsBySession.values()) {
+      total += clients.size;
+    }
+    return total;
+  };
+
   const writeSse = (sessionId: string, client: Response, payload: string) => {
     if (client.writableEnded || client.destroyed) {
       removeSseClient(sessionId, client);
+      return;
+    }
+    if (client.writableLength > MAX_SSE_BUFFER_BYTES) {
+      removeSseClient(sessionId, client);
+      client.destroy();
       return;
     }
     try {
@@ -225,6 +245,13 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   };
 
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
   app.use(express.json());
 
   // Reject cross-origin state-changing requests (allow localhost dev and same-origin deployed host)
@@ -275,6 +302,10 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   );
 
   app.get('/api/health', (_req, res) => {
+    if (!store.ping()) {
+      res.status(503).json({ ok: false, error: 'Database unavailable.' });
+      return;
+    }
     res.json({ ok: true });
   });
 
@@ -361,10 +392,15 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   app.get('/api/history', (req, res) => {
     const sessionId = resolveApiSessionId(req);
     const rawRoomId = req.query.roomId;
-    const roomId =
-      typeof rawRoomId === 'string' && rawRoomId.length > 0
-        ? rawRoomId
-        : BEDROOM_ROOM_ID;
+    let roomId: string;
+    if (rawRoomId === undefined) {
+      roomId = BEDROOM_ROOM_ID;
+    } else if (typeof rawRoomId === 'string' && rawRoomId.length > 0) {
+      roomId = rawRoomId;
+    } else {
+      res.status(400).json({ error: '"roomId" must be a non-empty string.' });
+      return;
+    }
     const result = store.getHistory(roomId, sessionId);
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
@@ -375,6 +411,14 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
 
   app.get('/api/events', (req, res) => {
     const sessionId = resolveApiSessionId(req);
+    const sessionClients = sseClientsBySession.get(sessionId);
+    if (
+      (sessionClients && sessionClients.size >= MAX_SSE_CLIENTS_PER_SESSION) ||
+      getTotalSseClients() >= MAX_SSE_CLIENTS_TOTAL
+    ) {
+      res.status(429).json({ error: 'Too many active event streams.' });
+      return;
+    }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -410,6 +454,13 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   const spaRoutes = new Set(['/', '/panel', '/scene']);
   if (resolvedStaticDir && fs.existsSync(resolvedStaticDir)) {
     const indexPath = path.join(resolvedStaticDir, 'index.html');
+    app.use((req, res, next) => {
+      if (req.path === '/index.html') {
+        res.redirect(302, '/');
+        return;
+      }
+      next();
+    });
     app.use(express.static(resolvedStaticDir, { index: false }));
 
     if (fs.existsSync(indexPath)) {
@@ -433,6 +484,29 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     }
   }
 
+  // Terminal JSON error handler (handles 413 Payload Too Large, malformed URIs, and unexpected errors)
+  app.use(
+    (
+      err: unknown,
+      _req: Request,
+      res: Response,
+      _next: NextFunction,
+    ) => {
+      void _next;
+      const errObj = err as { status?: number; type?: string; message?: string };
+      if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+        res.status(413).json({ error: 'Payload too large.' });
+        return;
+      }
+      if (err instanceof URIError || errObj?.status === 400) {
+        res.status(400).json({ error: 'Bad request.' });
+        return;
+      }
+      console.error('[server] Unhandled error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Internal server error.' });
+    },
+  );
+
   let isClosing = false;
   let simTimer: NodeJS.Timeout | undefined;
   let keepAliveTimer: NodeJS.Timeout | undefined;
@@ -440,7 +514,13 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   let checkpointTimer: NodeJS.Timeout | undefined;
 
   if (startSimulation) {
-    simTimer = setInterval(() => tick(), tickIntervalMs);
+    simTimer = setInterval(() => {
+      try {
+        tick();
+      } catch (err) {
+        console.error('[server] Simulation tick error:', err instanceof Error ? err.message : err);
+      }
+    }, tickIntervalMs);
     keepAliveTimer = setInterval(() => {
       for (const [sessionId, clients] of sseClientsBySession.entries()) {
         for (const client of clients) {
@@ -449,10 +529,18 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
       }
     }, keepAliveIntervalMs);
     pruneTimer = setInterval(() => {
-      pruneIdleSessions();
+      try {
+        pruneIdleSessions();
+      } catch (err) {
+        console.error('[server] Prune error:', err instanceof Error ? err.message : err);
+      }
     }, pruneIntervalMs);
     checkpointTimer = setInterval(() => {
-      store.checkpointAllSessions();
+      try {
+        store.checkpointAllSessions();
+      } catch (err) {
+        console.error('[server] Checkpoint error:', err instanceof Error ? err.message : err);
+      }
     }, checkpointIntervalMs);
   }
 

@@ -20,28 +20,40 @@ Reference for Phase 2 of [`adversarial-audit`](SKILL.md). Every sub-agent reads 
 ## Sub-Agent 4: Silent Failures, Observability & Repo Hygiene (`04-silent-hygiene.md`)
 - Swallowed errors & fake success: empty/swallowed `try/catch` blocks or ignored error returns silently succeeding (returning `200 OK`, exit code `0`, or fallback empty arrays/defaults on failure), hardcoded mock data or stubbed functions in production paths, unhandled null/EOF/timeout/signal (`SIGINT`/`SIGTERM`) states.
 - Observability & interface hygiene: raw stack traces or PII/secrets leaked in logs, stdout, or error responses; CLI diagnostic logs mixed into `stdout` (breaking pipes/JSON) instead of `stderr`; libraries printing unexpectedly or stripping original error causes; missing startup env/config validation (failing late instead of fail-fast).
-- Tooling & dependencies: dependency vulnerabilities (`audit` CLI), broken package metadata/exports/types, and broken repo tooling (`Verify`, `X-Ray`, `Diagrams`, `Play`, build/pack scripts).
+- Tooling & dependencies: dependency vulnerabilities (`audit` CLI), broken package metadata/exports/types, and broken or slow repo tooling (`Verify`, `X-Ray`, `Diagrams`, `Play`, build/pack scripts).
 
 ## Sub-Agent 5: Test Quality, Dead Code & Coverage Gaps (`05-debt-tests.md`)
 - Build on the `X-Ray` summary in `00-context.md` to verify dead code, unreachable branches, orphaned surfaces (routes, CLI commands, scenes/RPCs, exported symbols), and duplicated business rules.
-- Audit test quality: flag weak or white-box tests (mocking the unit under test, testing internal implementation details instead of observable behavior, tautological assertions, skipped/disabled tests, missing failure-path assertions).
-- List the **top 5 critical flows / contracts / failure scenarios** lacking automated black-box integration, contract, CLI, or E2E tests.
+- Audit test quality and boundaries: flag white-box tests (colocated in `src/`, importing private helpers or sub-components, mocking the unit under test, or asserting internal structure that blocks refactoring), tautological assertions, skipped/disabled tests, and missing failure-path assertions. Check whether `./verify` mechanically enforces the black-box test import boundary.
+- List the **top 5 critical flows / contracts / failure scenarios** lacking automated public-boundary black-box integration, contract, CLI, or E2E tests.
 
-## Sub-Agent 6: Live Black-Box Execution & Requirements QA (`06-live-qa.md`)
+## Sub-Agent 6a: Live API, Persistence & Adversarial State QA (`06a-live-api.md`, `WEB_APP` only)
+- Use an isolated sandbox directory and port under `/tmp/audit-<repo-name>/sandbox/api/`. If `00-context.md` marks the server unrunnable, report `BLOCKED (<exact reason>)` immediately and stop.
+- Test the real built server over HTTP/SSE/WebSocket without a browser:
+  - **Persistence & restart:** Create/edit/delete across core entities, restart the server cleanly, and confirm exact persisted state with zero silent loss.
+  - **Validation & malformed input:** Empty, boundary, Unicode, special-character, out-of-range, malformed JSON, wrong `Content-Type`, and oversized payloads—verify exact `4xx` responses and zero partial state mutation.
+  - **Concurrency & idempotency:** Rapid duplicate requests, concurrent competing writes (stock holds, locks, publishes, moves), and retries.
+  - **Auth & access control *(if in-scope)*:** Fresh unauthenticated client + two distinct user contexts probing private routes, admin paths, and cross-user resource URLs (IDOR), plus cookie flags and no secrets/PII in API payloads.
+- Record a Requirement Matrix for all API/state/persistence requirements in `00-context.md` (`PASS` / `PARTIAL` / `FAIL` / `BLOCKED`).
+
+## Sub-Agent 6b: Live Browser UI & Visual QA (`06b-live-ui.md`, `WEB_APP` only)
+- Use an isolated sandbox directory and port under `/tmp/audit-<repo-name>/sandbox/ui/` (separate from `6a`). If `00-context.md` marks the UI unrunnable, report `BLOCKED (<exact reason>)` immediately and stop.
+- Test the real built app in headless Chromium (Playwright / Browser MCP):
+  - **Active/Recent Version flows (deep):** Execute every active/recent-version user requirement end-to-end, performing a **hard page reload** after key create/edit/delete actions, testing browser Back/Forward mid-flow, and testing rapid double-clicks.
+  - **Prior Core flows (smoke):** Smoke-test primary user journeys from `Current Behavior` rather than exhaustively re-clicking every historical edge case already covered by green acceptance tests.
+  - **Layout & runtime telemetry:** Check narrow viewport (`375x812`) layout clipping/overflow (unless mobile is a Non-Goal), capture console errors, unhandled promise rejections, unexpected `4xx`/`5xx`, `200 OK` responses containing error/fallback JSON, looping API calls, and secrets/PII in browser storage. Save visual failure screenshots to `/tmp/audit-<repo-name>/artifacts/screenshots/`.
+- Record a Requirement Matrix for all UI/user-journey requirements in `00-context.md` (`PASS` / `PARTIAL` / `FAIL` / `BLOCKED`).
+
+## Sub-Agent 6: Live Black-Box Execution & Requirements QA (`06-live-qa.md`, non-`WEB_APP` harnesses)
 - If `00-context.md` marks the target completely unrunnable/unreachable, report `BLOCKED (<exact reason>)` immediately and stop. If partially runnable, run the deepest feasible black-box harness and mark untestable items `BLOCKED`.
-- **Requirements & Persistence Matrix (All Harnesses):** Execute every core user requirement in `00-context.md` end-to-end against the real running/built artifact and record a `PASS` / `PARTIAL` / `FAIL` / `BLOCKED` matrix.
+- Execute active/recent-version requirements deeply and smoke-verify prior core flows against the real built artifact, recording a `PASS` / `PARTIAL` / `FAIL` / `BLOCKED` matrix.
 - **Run ONLY the Harness(es) Tagged in `00-context.md`:**
-  - **`WEB_APP` [Playwright / Browser MCP / HTTP Client]:**
-    - Perform a **hard page reload** after every create/edit/delete action to confirm real backend persistence.
-    - Test rapid double-clicks / concurrent duplicate requests, browser Back/Forward mid-flow, empty/boundary/special-character inputs, malformed/wrong-`Content-Type` payloads, and narrow viewport (`375x812`) layout clipping (unless mobile is a Non-Goal).
-    - Open a fresh unauthenticated context (and a second test user context if auth is in-scope) to probe private routes, admin paths, and User A resource URLs (IDOR).
-    - Capture console errors, unhandled promise rejections, `4xx`/`5xx` responses, `200 OK` responses containing error/fallback JSON, looping API calls, and secrets/PII in storage/network payloads. Save visual failure screenshots to `/tmp/audit-<repo-name>/artifacts/screenshots/`.
   - **`CLI_PIPELINE` [Sandboxed Process Execution & Fixture Replay]:**
     - Run the real built binary/entrypoint inside `/tmp/audit-<repo-name>/sandbox/` (isolated `HOME`/config/output dirs) against small realistic fixtures (bounded runs only).
     - Verify exit codes (`0` on success, non-zero on every failure mode), strict `stdout` vs `stderr` separation (including `--json`/piped mode), and real on-disk output persistence without stray temp files.
     - Test idempotency / checkpoint resume (re-running the same input/command twice), empty/missing/corrupt/poison-pill inputs, filenames with spaces/Unicode/leading dashes, invalid flags, and unreachable upstream/local-server failure handling.
   - **`GAME_APP` [Headless Engine / Scripted Scene & Network Harness]:**
-    - Run the real engine/app headless (e.g., `godot --headless` scene/script runner or packaged app automation) inside `/tmp/audit-<repo-name>/sandbox/` to exercise core gameplay loops, state transitions, and save/load persistence across restarts.
+    - Run the real engine/app headless (e.g. `godot --headless` scene/script runner or packaged app automation) inside `/tmp/audit-<repo-name>/sandbox/` to exercise core gameplay loops, state transitions, and save/load persistence across restarts.
     - For multiplayer/networked apps, launch local host + peer instances to test join/sync, invalid/out-of-turn actions, and mid-session disconnect/reconnect behavior.
     - Capture engine stderr/stdout `ERROR:`/`SCRIPT ERROR:` lines, orphan node/resource leak warnings, and crash/hang exit codes. Mark visual/rendering checks `BLOCKED` if no display/automation harness is available.
   - **`LIBRARY_SDK` [External Consumer Harness]:**
@@ -57,11 +69,11 @@ Reference for Phase 2 of [`adversarial-audit`](SKILL.md). Every sub-agent reads 
 - **Attack / Failure Scenario:** Step-by-step trigger
 - **Minimal Fix:** Concrete root-cause fix strategy (read-only; no code edits)
 
-## Required Finding Schema (Sub-Agent 6 — Live QA)
+## Required Finding Schema (Live QA Sub-Agents: `6a`, `6b`, `6`)
 - **Requirement Matrix:** Table of Requirement → Status (`PASS` / `PARTIAL` / `FAIL` / `BLOCKED`) → Notes
 - **Per-Finding Block:**
   - **ID & Title** | **Severity:** `Critical` / `High` / `Medium` / `Low`
-  - **Surface / Command / Route:** e.g., `/dashboard/billing (375x812)`, `mycli run --resume`, `godot --headless ...`, or `sdk.parse()`
+  - **Surface / Command / Route:** e.g. `/dashboard/billing (375x812)`, `mycli run --resume`, `godot --headless ...`, or `sdk.parse()`
   - **Reproduction Steps:** Numbered actions, exact CLI command, or consumer snippet path
   - **Runtime Evidence:** Exact exit code / HTTP status + payload / console or engine stderr excerpt, and artifact/screenshot path (`/tmp/audit-<repo-name>/artifacts/...`)
   - **Expected vs. Actual Behavior**

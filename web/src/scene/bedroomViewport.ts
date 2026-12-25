@@ -149,6 +149,7 @@ export function mountBedroomViewport(
       resizeObserver.disconnect();
       window.removeEventListener('resize', resize);
       diorama.dispose();
+      renderer.forceContextLoss();
       renderer.dispose();
       canvas.remove();
     },

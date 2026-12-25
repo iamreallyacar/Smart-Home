@@ -69,7 +69,7 @@ async function run() {
     pageA.on('pageerror', (err) => errorsA.push(err.message));
 
     await pageA.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
-    await pageA.getByRole('heading', { name: 'Bedroom Control Panel' }).waitFor();
+    await pageA.getByRole('heading', { name: 'Smart Home Control Panel' }).waitFor();
     await pageA.getByRole('heading', { name: 'Bedroom Diorama' }).waitFor();
     await pageA.getByRole('button', { name: 'Turn Light On' }).waitFor();
     await pageA.getByText('Connected', { exact: true }).waitFor();
@@ -80,7 +80,11 @@ async function run() {
     assert.equal(sidA.httpOnly, true, 'smarthome_sid cookie must be HttpOnly');
 
     // Toggle light on and verify persistence across reload
+    const patchDone = pageA.waitForResponse(
+      (res) => res.url().includes('/api/devices/bedroom-light') && res.request().method() === 'PATCH' && res.status() === 200,
+    );
     await pageA.getByRole('button', { name: 'Turn Light On' }).click();
+    await patchDone;
     await pageA.getByRole('button', { name: 'Turn Light Off' }).waitFor();
     await pageA.reload({ waitUntil: 'domcontentloaded' });
     await pageA.getByRole('button', { name: 'Turn Light Off' }).waitFor();

@@ -38,7 +38,9 @@ COPY --from=build /app/shared/dist shared/dist
 COPY --from=build /app/server/dist server/dist
 COPY --from=build /app/web/dist web/dist
 
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data && chown -R node:node /app /app/data
+
+USER node
 
 EXPOSE 3001
 

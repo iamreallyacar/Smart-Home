@@ -20,7 +20,8 @@ import {
   type HomeState,
 } from '@smart-home/shared';
 import { createApp, SESSION_COOKIE_NAME } from './app.js';
-import { DEFAULT_SESSION_ID } from './store.js';
+
+const DEFAULT_SESSION_ID = 'default';
 
 function makeTempDir(prefix = 'smart-home-s4-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

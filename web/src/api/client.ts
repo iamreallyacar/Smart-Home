@@ -1,5 +1,6 @@
 import {
   DEFAULT_MAX_TELEMETRY_SAMPLES,
+  computePowerSnapshot,
   type AcPatch,
   type BlindPatch,
   type Device,
@@ -93,9 +94,18 @@ export function projectHomeState(store: OptimisticHomeState): HomeState | null {
       i === idx ? applyOptimisticPatch(device, mutation.patch) : device,
     );
   }
+  const { totalWatts, roomWatts } = computePowerSnapshot(
+    store.confirmed.rooms,
+    devices,
+  );
   return {
     ...store.confirmed,
     devices,
+    energy: {
+      ...store.confirmed.energy,
+      totalWatts,
+      roomWatts,
+    },
   };
 }
 
@@ -161,8 +171,17 @@ export function rollbackOptimisticMutation(
   };
 }
 
+const FETCH_TIMEOUT_MS = 15_000;
+
+function timeoutSignal(): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    : undefined;
+}
+
 export async function fetchHomeState(): Promise<HomeState> {
-  const res = await fetch('/api/home');
+  const signal = timeoutSignal();
+  const res = await fetch('/api/home', signal ? { signal } : undefined);
   if (!res.ok) {
     throw new Error(`Failed to fetch home state (${res.status})`);
   }
@@ -173,10 +192,12 @@ export async function patchDeviceState(
   deviceId: string,
   patch: DevicePatch,
 ): Promise<HomeState> {
+  const signal = timeoutSignal();
   const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     let message = `Update failed (${res.status})`;
@@ -221,7 +242,11 @@ export function appendTelemetrySample(
 }
 
 export async function fetchHistory(roomId: string): Promise<HistoryResponse> {
-  const res = await fetch(`/api/history?roomId=${encodeURIComponent(roomId)}`);
+  const signal = timeoutSignal();
+  const res = await fetch(
+    `/api/history?roomId=${encodeURIComponent(roomId)}`,
+    signal ? { signal } : undefined,
+  );
   if (!res.ok) {
     throw new Error(`Failed to fetch history (${res.status})`);
   }
@@ -229,10 +254,12 @@ export async function fetchHistory(roomId: string): Promise<HistoryResponse> {
 }
 
 export async function patchSimState(patch: SimPatch): Promise<HomeState> {
+  const signal = timeoutSignal();
   const res = await fetch('/api/sim', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     let message = `Simulation update failed (${res.status})`;
@@ -250,8 +277,10 @@ export async function patchSimState(patch: SimPatch): Promise<HomeState> {
 }
 
 export async function applyScene(sceneId: SceneId): Promise<HomeState> {
+  const signal = timeoutSignal();
   const res = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/apply`, {
     method: 'POST',
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     let message = `Scene apply failed (${res.status})`;
@@ -272,10 +301,12 @@ export async function patchRuleState(
   ruleId: RuleId,
   patch: RulePatch,
 ): Promise<HomeState> {
+  const signal = timeoutSignal();
   const res = await fetch(`/api/rules/${encodeURIComponent(ruleId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     let message = `Rule update failed (${res.status})`;
@@ -312,7 +343,7 @@ export function subscribeHomeState(
       const parsed = JSON.parse(event.data) as HomeState;
       handlers.onState(parsed);
     } catch {
-      // ignore malformed frames
+      console.warn('[sse] Ignoring malformed event frame.');
     }
   };
 

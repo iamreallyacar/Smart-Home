@@ -207,7 +207,8 @@
   color: #ffffff;
 }
 
-.scene-room-btn--active {
+.scene-room-btn--active,
+.scene-room-btn--active:hover {
   background: #f8fafc;
   color: #0f172a;
 }

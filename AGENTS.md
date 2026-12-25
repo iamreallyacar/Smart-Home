@@ -12,11 +12,11 @@
 - **Challenge the premise:** Before non-trivial work, challenge the premise first: if it looks flawed or unnecessary, push back and discuss it before proposing solutions.
 - **Simpler path:** Once the premise holds, check for a simpler or better option before committing to the proposed approach.
 - **Scope:** Implement only what `REQUIREMENTS.md` specifies, respecting its Non-Goals.
-- **Verification:** Test only observable behavior and invariants (black-box); any compliant implementation must pass the same tests. Whenever a slice touches timers, state machines, or concurrency/networking, add a deterministic-seed fuzz/chaos test exercising those invariants.
-- **Test integrity:** Keep all existing passing tests intact (never weaken, skip, or delete them to make code pass). If an existing test looks wrong, stop and escalate.
-- **Root-cause fixes:** Reproduce bugs first, then fix the root cause; if it sits outside current scope or design, stop and escalate.
-- **Done gate:** Run the `Verify` command above and report actual output confirming exit `0` before declaring work done. If a missing tool or environment blocks verification, report `BLOCKED`, never `PASS`.
+- **Black-box verification:** Test exclusively through public boundaries (UI, HTTP/SSE/CLI, or a declared public domain contract), asserting observable behavior and domain invariants so any compliant implementation passes. Place tests outside internal source trees and test public contracts rather than private helpers or sub-components. When a slice touches timers, state machines, or concurrency/networking, add a deterministic-seed fuzz/chaos test exercising those invariants.
+- **Test integrity:** Keep existing passing tests intact; escalate if one looks wrong. A white-box test coupled to private internals may be removed only during explicit audit or cleanup after a passing public-boundary test covers the same requirement.
+- **Root-cause fixes:** Reproduce bugs first with a failing black-box test, then fix the root cause; escalate if it sits outside current scope or design.
+- **Tight loop & Done gate:** Iterate with targeted checks and tests while coding or fixing; run the full `Verify` command once at the end and report actual output confirming exit `0`. Report `BLOCKED` (never `PASS`) if a missing tool or environment prevents verification.
 
 ## Slice Workflow
-- **Specified slices only:** Build only the slice(s) I specify. Track completed items with `- [ ]` / `- [x]` in `REQUIREMENTS.md`, checking off `[x]` only when an item is completely done.
-- **Commit gates:** When I approve updated `REQUIREMENTS.md`, commit and stop. When I approve playtested slice(s), run the `Diagrams` command above, commit, and stop.
+- **Specified slices only:** Build only the slice(s) I specify from `REQUIREMENTS.md` (`Active Version`), checking off `[x]` only when completely done.
+- **Commit gates:** Commit and stop after I approve updated `REQUIREMENTS.md`. After I approve playtested slice(s), run `Diagrams`, commit, and stop.
