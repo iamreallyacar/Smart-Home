@@ -293,4 +293,51 @@ describe('Audit regression suite — energy, hysteresis, persistence, bounds & H
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('protects active SSE sessions from maxSessions eviction when new sessions arrive', async () => {
+    const { dir, dbPath } = createTempDbPath('sh-evict-sse-');
+    const srv = await startTestServer({ dbPath, maxSessions: 3 });
+    const ac = new AbortController();
+    try {
+      const sseSid = 'active_sse_session_12345';
+      // Connect SSE for sseSid and mutate its light so we can detect eviction/reset
+      const sseRes = await fetch(`${srv.baseUrl}/api/events`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sseSid}` },
+        signal: ac.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      await fetch(`${srv.baseUrl}/api/devices/${BEDROOM_LIGHT_ID}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `${SESSION_COOKIE_NAME}=${sseSid}`,
+        },
+        body: JSON.stringify({ on: true, brightness: 42 }),
+      });
+
+      // Create enough other idle sessions to trigger maxSessions eviction
+      for (let i = 0; i < 4; i++) {
+        const idleSid = `idle_session_evict_${i}_12345`;
+        const res = await fetch(`${srv.baseUrl}/api/home`, {
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${idleSid}` },
+        });
+        assert.equal(res.status, 200);
+      }
+
+      // Active SSE session must still exist in DB with its mutated state intact
+      assert.equal(srv.instance.store.hasSessionInDb(sseSid), true);
+      const afterRes = await fetch(`${srv.baseUrl}/api/home`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sseSid}` },
+      });
+      const afterState = (await afterRes.json()) as HomeState;
+      const light = afterState.devices.find((d) => d.id === BEDROOM_LIGHT_ID);
+      assert.ok(light && light.type === 'light_dimmable');
+      assert.equal(light.on, true);
+      assert.equal(light.brightness, 42);
+    } finally {
+      ac.abort();
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

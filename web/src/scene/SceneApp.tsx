@@ -8,11 +8,8 @@ import {
   LIVING_BLIND_ID,
   LIVING_LIGHT_ID,
   LIVING_ROOM_ID,
+  findDeviceById,
   formatSimClock,
-  type AcDevice,
-  type BlindDevice,
-  type DimmableLightDevice,
-  type DoorSensorDevice,
   type HomeState,
 } from '@smart-home/shared';
 import { useHomeState } from '../api/useHomeState';
@@ -28,32 +25,15 @@ function toSceneState(
   state: HomeState,
   activeRoomId: string,
 ): BedroomSceneState | null {
-  const light = state.devices.find(
-    (d): d is DimmableLightDevice =>
-      d.id === BEDROOM_LIGHT_ID && d.type === 'light_dimmable',
-  );
-  const ac = state.devices.find(
-    (d): d is AcDevice => d.id === BEDROOM_AC_ID && d.type === 'ac',
-  );
-  const blind = state.devices.find(
-    (d): d is BlindDevice => d.id === BEDROOM_BLIND_ID && d.type === 'blind',
-  );
+  const light = findDeviceById(state.devices, BEDROOM_LIGHT_ID, 'light_dimmable');
+  const ac = findDeviceById(state.devices, BEDROOM_AC_ID, 'ac');
+  const blind = findDeviceById(state.devices, BEDROOM_BLIND_ID, 'blind');
   if (!light || !ac || !blind) return null;
 
-  const livingLight = state.devices.find(
-    (d): d is DimmableLightDevice =>
-      d.id === LIVING_LIGHT_ID && d.type === 'light_dimmable',
-  );
-  const livingAc = state.devices.find(
-    (d): d is AcDevice => d.id === LIVING_AC_ID && d.type === 'ac',
-  );
-  const livingBlind = state.devices.find(
-    (d): d is BlindDevice => d.id === LIVING_BLIND_ID && d.type === 'blind',
-  );
-  const door = state.devices.find(
-    (d): d is DoorSensorDevice =>
-      d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
-  );
+  const livingLight = findDeviceById(state.devices, LIVING_LIGHT_ID, 'light_dimmable');
+  const livingAc = findDeviceById(state.devices, LIVING_AC_ID, 'ac');
+  const livingBlind = findDeviceById(state.devices, LIVING_BLIND_ID, 'blind');
+  const door = findDeviceById(state.devices, CONNECTING_DOOR_ID, 'door_sensor');
 
   return {
     lightOn: light.on,
@@ -102,37 +82,27 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
       if (device === 'light' || device === 'living-light') {
         const targetId =
           device === 'light' ? BEDROOM_LIGHT_ID : LIVING_LIGHT_ID;
-        const light = current.devices.find(
-          (d): d is DimmableLightDevice =>
-            d.id === targetId && d.type === 'light_dimmable',
-        );
+        const light = findDeviceById(current.devices, targetId, 'light_dimmable');
         if (light) {
           void updateDeviceRef.current(light.id, { on: !light.on });
         }
       } else if (device === 'ac' || device === 'living-ac') {
         const targetId = device === 'ac' ? BEDROOM_AC_ID : LIVING_AC_ID;
-        const ac = current.devices.find(
-          (d): d is AcDevice => d.id === targetId && d.type === 'ac',
-        );
+        const ac = findDeviceById(current.devices, targetId, 'ac');
         if (ac) {
           void updateDeviceRef.current(ac.id, { on: !ac.on });
         }
       } else if (device === 'blind' || device === 'living-blind') {
         const targetId =
           device === 'blind' ? BEDROOM_BLIND_ID : LIVING_BLIND_ID;
-        const blind = current.devices.find(
-          (d): d is BlindDevice => d.id === targetId && d.type === 'blind',
-        );
+        const blind = findDeviceById(current.devices, targetId, 'blind');
         if (blind) {
           void updateDeviceRef.current(blind.id, {
             state: blind.state === 'open' ? 'closed' : 'open',
           });
         }
       } else if (device === 'door') {
-        const door = current.devices.find(
-          (d): d is DoorSensorDevice =>
-            d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
-        );
+        const door = findDeviceById(current.devices, CONNECTING_DOOR_ID, 'door_sensor');
         if (door) {
           void updateDeviceRef.current(door.id, {
             state: door.state === 'open' ? 'closed' : 'open',
@@ -183,24 +153,30 @@ export function SceneApp({ embedded = false }: SceneAppProps = {}) {
   const activeRoom =
     state?.rooms.find((r) => r.id === activeRoomId) ?? state?.rooms[0] ?? null;
   const isLiving = activeRoom?.id === LIVING_ROOM_ID;
-  const light = state?.devices.find(
-    (d): d is DimmableLightDevice =>
-      d.id === (isLiving ? LIVING_LIGHT_ID : BEDROOM_LIGHT_ID) &&
-      d.type === 'light_dimmable',
-  );
-  const ac = state?.devices.find(
-    (d): d is AcDevice =>
-      d.id === (isLiving ? LIVING_AC_ID : BEDROOM_AC_ID) && d.type === 'ac',
-  );
-  const blind = state?.devices.find(
-    (d): d is BlindDevice =>
-      d.id === (isLiving ? LIVING_BLIND_ID : BEDROOM_BLIND_ID) &&
-      d.type === 'blind',
-  );
-  const door = state?.devices.find(
-    (d): d is DoorSensorDevice =>
-      d.id === CONNECTING_DOOR_ID && d.type === 'door_sensor',
-  );
+  const light = state
+    ? findDeviceById(
+        state.devices,
+        isLiving ? LIVING_LIGHT_ID : BEDROOM_LIGHT_ID,
+        'light_dimmable',
+      )
+    : undefined;
+  const ac = state
+    ? findDeviceById(
+        state.devices,
+        isLiving ? LIVING_AC_ID : BEDROOM_AC_ID,
+        'ac',
+      )
+    : undefined;
+  const blind = state
+    ? findDeviceById(
+        state.devices,
+        isLiving ? LIVING_BLIND_ID : BEDROOM_BLIND_ID,
+        'blind',
+      )
+    : undefined;
+  const door = state
+    ? findDeviceById(state.devices, CONNECTING_DOOR_ID, 'door_sensor')
+    : undefined;
 
   const statusLabel =
     connection === 'connected'

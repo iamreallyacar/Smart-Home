@@ -468,4 +468,55 @@ describe('Slice 9 — Living Room, clickable connecting door & camera tweening',
       diorama.dispose();
     }
   });
+
+  it('keeps Bedroom and Living Room AC geometry consistent and scales sun intensity with both blinds', () => {
+    const diorama = buildBedroomDiorama();
+    try {
+      const bedroomAc = diorama.scene.getObjectByName('air-conditioner');
+      const livingAc = diorama.scene.getObjectByName('living-air-conditioner');
+      assert.ok(bedroomAc && livingAc, 'expected both AC groups');
+      assert.equal(
+        livingAc.children.length,
+        bedroomAc.children.length,
+        'Living Room AC should have the same louver slats as Bedroom AC',
+      );
+
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'open',
+        livingBlindState: 'open',
+        simTimeMin: 12 * 60,
+      });
+      const bothOpen = diorama.readVisuals().sunLightIntensity;
+
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        livingBlindState: 'open',
+        simTimeMin: 12 * 60,
+      });
+      const livingOnlyOpen = diorama.readVisuals().sunLightIntensity;
+
+      diorama.applyState({
+        lightOn: false,
+        lightBrightness: 100,
+        acOn: false,
+        blindState: 'closed',
+        livingBlindState: 'closed',
+        simTimeMin: 12 * 60,
+      });
+      const bothClosed = diorama.readVisuals().sunLightIntensity;
+
+      assert.ok(
+        bothOpen > livingOnlyOpen && livingOnlyOpen > bothClosed,
+        `expected bothOpen (${bothOpen}) > livingOnlyOpen (${livingOnlyOpen}) > bothClosed (${bothClosed})`,
+      );
+    } finally {
+      diorama.dispose();
+    }
+  });
 });

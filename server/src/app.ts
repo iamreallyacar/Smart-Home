@@ -1,8 +1,17 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { BEDROOM_ROOM_ID, type HomeState } from '@smart-home/shared';
+import {
+  SESSION_COOKIE_NAME,
+  generateSessionId,
+  getValidSessionCookie,
+  parsePositiveIntEnv,
+  requireAllowedOrigin,
+  resolveApiSessionId,
+  setSessionCookie,
+} from './httpHelpers.js';
+import { SseHub } from './sseHub.js';
 import {
   DEFAULT_SESSION_ID,
   DEFAULT_SESSION_TTL_MS,
@@ -10,11 +19,7 @@ import {
   HomeStateStore,
 } from './store.js';
 
-export const SESSION_COOKIE_NAME = 'smarthome_sid';
-const SESSION_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const MAX_SSE_CLIENTS_PER_SESSION = 20;
-const MAX_SSE_CLIENTS_TOTAL = 200;
-const MAX_SSE_BUFFER_BYTES = 256 * 1024;
+export { SESSION_COOKIE_NAME, getValidSessionCookie, resolveApiSessionId };
 
 export interface CreateAppOptions {
   dbPath?: string;
@@ -26,6 +31,7 @@ export interface CreateAppOptions {
   tempStepC?: number;
   simMinutesPerTick?: number;
   maxTelemetrySamples?: number;
+  maxSessions?: number;
   legacySimplePhysics?: boolean;
   startSimulation?: boolean;
   staticDir?: string;
@@ -37,6 +43,7 @@ export interface ServerInstance {
   broadcast: (state: HomeState, sessionId?: string) => void;
   tick: (sessionId?: string) => { changed: boolean; state: HomeState };
   pruneIdleSessions: (nowMs?: number) => string[];
+  closeStreams: () => void;
   close: () => void;
 }
 
@@ -53,74 +60,6 @@ export const DEFAULT_STATIC_DIR = path.resolve(
   'web',
   'dist',
 );
-
-function parseCookies(header: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!header) return result;
-  for (const part of header.split(';')) {
-    const eqIndex = part.indexOf('=');
-    if (eqIndex === -1) continue;
-    const key = part.slice(0, eqIndex).trim();
-    const rawValue = part.slice(eqIndex + 1).trim();
-    if (!key) continue;
-    try {
-      result[key] = decodeURIComponent(rawValue);
-    } catch {
-      result[key] = rawValue;
-    }
-  }
-  return result;
-}
-
-export function getValidSessionCookie(req: Request): string | undefined {
-  const cookies = parseCookies(req.headers.cookie);
-  const sid = cookies[SESSION_COOKIE_NAME];
-  if (typeof sid === 'string' && SESSION_ID_RE.test(sid)) {
-    return sid;
-  }
-  return undefined;
-}
-
-export function resolveApiSessionId(req: Request): string {
-  return getValidSessionCookie(req) ?? DEFAULT_SESSION_ID;
-}
-
-function generateSessionId(): string {
-  return crypto.randomBytes(24).toString('base64url');
-}
-
-function isSecureRequest(req: Request): boolean {
-  if (req.secure) return true;
-  const proto = req.headers['x-forwarded-proto'];
-  if (typeof proto === 'string') {
-    const first = proto.split(',')[0]?.trim().toLowerCase();
-    return first === 'https';
-  }
-  return false;
-}
-
-function setSessionCookie(req: Request, res: Response, sessionId: string): void {
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionId)}`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-  ];
-  if (isSecureRequest(req)) {
-    parts.push('Secure');
-  }
-  res.append('Set-Cookie', parts.join('; '));
-}
-
-function parsePositiveIntEnv(name: string): number | undefined {
-  const raw = process.env[name];
-  if (!raw) return undefined;
-  const num = Number(raw);
-  if (Number.isFinite(num) && num > 0) {
-    return Math.floor(num);
-  }
-  return undefined;
-}
 
 export function createApp(options: CreateAppOptions = {}): ServerInstance {
   const rawDbPath = options.dbPath ?? process.env.DB_PATH ?? DEFAULT_DB_PATH;
@@ -144,74 +83,30 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     process.env.STATIC_DIR ??
     (process.env.NODE_ENV === 'production' ? DEFAULT_STATIC_DIR : undefined);
 
+  const sseHub = new SseHub();
   const store = new HomeStateStore(dbPath, {
     tempStepC,
     sessionTtlMs,
+    isSessionProtected: (sessionId) => sseHub.hasActiveClients(sessionId),
     ...(options.simMinutesPerTick !== undefined
       ? { simMinutesPerTick: options.simMinutesPerTick }
       : {}),
     ...(options.maxTelemetrySamples !== undefined
       ? { maxTelemetrySamples: options.maxTelemetrySamples }
       : {}),
+    ...(options.maxSessions !== undefined
+      ? { maxSessions: options.maxSessions }
+      : {}),
     ...(options.legacySimplePhysics !== undefined
       ? { legacySimplePhysics: options.legacySimplePhysics }
       : {}),
   });
-  const sseClientsBySession = new Map<string, Set<Response>>();
-
-  const addSseClient = (sessionId: string, client: Response) => {
-    let clients = sseClientsBySession.get(sessionId);
-    if (!clients) {
-      clients = new Set<Response>();
-      sseClientsBySession.set(sessionId, clients);
-    }
-    clients.add(client);
-  };
-
-  const removeSseClient = (sessionId: string, client: Response) => {
-    const clients = sseClientsBySession.get(sessionId);
-    if (!clients) return;
-    clients.delete(client);
-    if (clients.size === 0) {
-      sseClientsBySession.delete(sessionId);
-    }
-  };
-
-  const getTotalSseClients = (): number => {
-    let total = 0;
-    for (const clients of sseClientsBySession.values()) {
-      total += clients.size;
-    }
-    return total;
-  };
-
-  const writeSse = (sessionId: string, client: Response, payload: string) => {
-    if (client.writableEnded || client.destroyed) {
-      removeSseClient(sessionId, client);
-      return;
-    }
-    if (client.writableLength > MAX_SSE_BUFFER_BYTES) {
-      removeSseClient(sessionId, client);
-      client.destroy();
-      return;
-    }
-    try {
-      client.write(payload);
-    } catch {
-      removeSseClient(sessionId, client);
-    }
-  };
 
   const broadcast = (
     state: HomeState,
     sessionId: string = DEFAULT_SESSION_ID,
   ) => {
-    const clients = sseClientsBySession.get(sessionId);
-    if (!clients) return;
-    const payload = `data: ${JSON.stringify(state)}\n\n`;
-    for (const client of clients) {
-      writeSse(sessionId, client, payload);
-    }
+    sseHub.broadcast(state, sessionId);
   };
 
   const tick = (sessionId?: string): { changed: boolean; state: HomeState } => {
@@ -237,10 +132,9 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   };
 
   const pruneIdleSessions = (nowMs: number = Date.now()): string[] => {
-    const protectedSessionIds = new Set<string>(sseClientsBySession.keys());
     return store.pruneIdleSessions(nowMs, {
       ttlMs: sessionTtlMs,
-      protectedSessionIds,
+      protectedSessionIds: sseHub.getActiveSessionIds(),
     });
   };
 
@@ -254,41 +148,9 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
   });
   app.use(express.json());
 
-  // Reject cross-origin state-changing requests (allow localhost dev and same-origin deployed host)
-  const isAllowedOrigin = (origin: string, req: Request): boolean => {
-    try {
-      const parsed = new URL(origin);
-      if (
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === '[::1]'
-      ) {
-        return true;
-      }
-      const host = req.headers.host;
-      if (typeof host === 'string' && host.length > 0 && parsed.host === host) {
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          return false;
-        }
-        if (isSecureRequest(req) && parsed.protocol !== 'https:') {
-          return false;
-        }
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  };
-
   // Handle malformed JSON payloads with 400 Bad Request
   app.use(
-    (
-      err: unknown,
-      _req: Request,
-      res: Response,
-      next: NextFunction,
-    ) => {
+    (err: unknown, _req: Request, res: Response, next: NextFunction) => {
       if (
         err instanceof SyntaxError &&
         'status' in err &&
@@ -314,77 +176,49 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     res.json(store.getState(sessionId));
   });
 
-  app.patch('/api/devices/:id', (req, res) => {
-    const origin = req.headers.origin;
-    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
-      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
-      return;
-    }
-
-    const deviceId = req.params.id;
+  app.patch('/api/devices/:id', requireAllowedOrigin, (req, res) => {
+    const deviceId = String(req.params.id);
     const sessionId = resolveApiSessionId(req);
     const result = store.updateDevice(deviceId, req.body, sessionId);
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-
     broadcast(result.state, sessionId);
     res.json(result.state);
   });
 
-  app.patch('/api/sim', (req, res) => {
-    const origin = req.headers.origin;
-    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
-      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
-      return;
-    }
-
+  app.patch('/api/sim', requireAllowedOrigin, (req, res) => {
     const sessionId = resolveApiSessionId(req);
     const result = store.updateSim(req.body, sessionId);
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-
     broadcast(result.state, sessionId);
     res.json(result.state);
   });
 
-  app.post('/api/scenes/:id/apply', (req, res) => {
-    const origin = req.headers.origin;
-    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
-      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
-      return;
-    }
-
-    const sceneId = req.params.id;
+  app.post('/api/scenes/:id/apply', requireAllowedOrigin, (req, res) => {
+    const sceneId = String(req.params.id);
     const sessionId = resolveApiSessionId(req);
     const result = store.applyScene(sceneId, sessionId);
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-
     broadcast(result.state, sessionId);
     res.json(result.state);
   });
 
-  app.patch('/api/rules/:id', (req, res) => {
-    const origin = req.headers.origin;
-    if (typeof origin === 'string' && !isAllowedOrigin(origin, req)) {
-      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
-      return;
-    }
-
-    const ruleId = req.params.id;
+  app.patch('/api/rules/:id', requireAllowedOrigin, (req, res) => {
+    const ruleId = String(req.params.id);
     const sessionId = resolveApiSessionId(req);
     const result = store.updateRule(ruleId, req.body, sessionId);
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-
     broadcast(result.state, sessionId);
     res.json(result.state);
   });
@@ -411,11 +245,7 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
 
   app.get('/api/events', (req, res) => {
     const sessionId = resolveApiSessionId(req);
-    const sessionClients = sseClientsBySession.get(sessionId);
-    if (
-      (sessionClients && sessionClients.size >= MAX_SSE_CLIENTS_PER_SESSION) ||
-      getTotalSseClients() >= MAX_SSE_CLIENTS_TOTAL
-    ) {
+    if (!sseHub.canAccept(sessionId)) {
       res.status(429).json({ error: 'Too many active event streams.' });
       return;
     }
@@ -425,8 +255,8 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
-    addSseClient(sessionId, res);
-    writeSse(
+    sseHub.add(sessionId, res);
+    sseHub.write(
       sessionId,
       res,
       `data: ${JSON.stringify(store.getState(sessionId))}\n\n`,
@@ -436,7 +266,7 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
     const onClose = () => {
       if (closed) return;
       closed = true;
-      removeSseClient(sessionId, res);
+      sseHub.remove(sessionId, res);
       if (!isClosing) {
         store.touchSession(sessionId);
       }
@@ -486,12 +316,7 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
 
   // Terminal JSON error handler (handles 413 Payload Too Large, malformed URIs, and unexpected errors)
   app.use(
-    (
-      err: unknown,
-      _req: Request,
-      res: Response,
-      _next: NextFunction,
-    ) => {
+    (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
       void _next;
       const errObj = err as { status?: number; type?: string; message?: string };
       if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
@@ -502,7 +327,10 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
         res.status(400).json({ error: 'Bad request.' });
         return;
       }
-      console.error('[server] Unhandled error:', err instanceof Error ? err.message : err);
+      console.error(
+        '[server] Unhandled error:',
+        err instanceof Error ? err.message : err,
+      );
       res.status(500).json({ error: 'Internal server error.' });
     },
   );
@@ -518,46 +346,66 @@ export function createApp(options: CreateAppOptions = {}): ServerInstance {
       try {
         tick();
       } catch (err) {
-        console.error('[server] Simulation tick error:', err instanceof Error ? err.message : err);
+        console.error(
+          '[server] Simulation tick error:',
+          err instanceof Error ? err.message : err,
+        );
       }
     }, tickIntervalMs);
     keepAliveTimer = setInterval(() => {
-      for (const [sessionId, clients] of sseClientsBySession.entries()) {
-        for (const client of clients) {
-          writeSse(sessionId, client, ': keep-alive\n\n');
+      sseHub.sendKeepAlive((sessionId) => {
+        if (!isClosing) {
+          store.touchExistingSession(sessionId);
         }
-      }
+      });
     }, keepAliveIntervalMs);
     pruneTimer = setInterval(() => {
       try {
         pruneIdleSessions();
       } catch (err) {
-        console.error('[server] Prune error:', err instanceof Error ? err.message : err);
+        console.error(
+          '[server] Prune error:',
+          err instanceof Error ? err.message : err,
+        );
       }
     }, pruneIntervalMs);
     checkpointTimer = setInterval(() => {
       try {
         store.checkpointAllSessions();
       } catch (err) {
-        console.error('[server] Checkpoint error:', err instanceof Error ? err.message : err);
+        console.error(
+          '[server] Checkpoint error:',
+          err instanceof Error ? err.message : err,
+        );
       }
     }, checkpointIntervalMs);
   }
 
-  const close = () => {
+  const closeStreams = () => {
     isClosing = true;
-    if (simTimer) clearInterval(simTimer);
-    if (keepAliveTimer) clearInterval(keepAliveTimer);
-    if (pruneTimer) clearInterval(pruneTimer);
-    if (checkpointTimer) clearInterval(checkpointTimer);
-    for (const clients of sseClientsBySession.values()) {
-      for (const client of clients) {
-        client.end();
-      }
+    if (simTimer) {
+      clearInterval(simTimer);
+      simTimer = undefined;
     }
-    sseClientsBySession.clear();
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = undefined;
+    }
+    if (pruneTimer) {
+      clearInterval(pruneTimer);
+      pruneTimer = undefined;
+    }
+    if (checkpointTimer) {
+      clearInterval(checkpointTimer);
+      checkpointTimer = undefined;
+    }
+    sseHub.closeAll();
+  };
+
+  const close = () => {
+    closeStreams();
     store.close();
   };
 
-  return { app, store, broadcast, tick, pruneIdleSessions, close };
+  return { app, store, broadcast, tick, pruneIdleSessions, closeStreams, close };
 }

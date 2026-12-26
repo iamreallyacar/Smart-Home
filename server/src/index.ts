@@ -23,6 +23,9 @@ const shutdown = (exitCode = 0) => {
   }, 5000);
   forceExitTimer.unref();
 
+  // End open SSE streams and stop timers first so server.close() drains promptly
+  instance.closeStreams();
+
   server.close(() => {
     clearTimeout(forceExitTimer);
     try {

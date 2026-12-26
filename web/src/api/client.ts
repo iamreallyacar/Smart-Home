@@ -1,12 +1,8 @@
 import {
   DEFAULT_MAX_TELEMETRY_SAMPLES,
+  applyDevicePatch,
   computePowerSnapshot,
-  type AcPatch,
-  type BlindPatch,
-  type Device,
   type DevicePatch,
-  type DimmableLightPatch,
-  type DoorSensorPatch,
   type HistoryResponse,
   type HomeState,
   type RuleId,
@@ -48,37 +44,6 @@ export function createOptimisticHomeState(
   };
 }
 
-function applyOptimisticPatch(device: Device, patch: DevicePatch): Device {
-  if (device.type === 'light_dimmable') {
-    const p = patch as DimmableLightPatch;
-    return {
-      ...device,
-      ...(p.on !== undefined ? { on: p.on } : {}),
-      ...(p.brightness !== undefined ? { brightness: p.brightness } : {}),
-    };
-  }
-  if (device.type === 'ac') {
-    const p = patch as AcPatch;
-    return {
-      ...device,
-      ...(p.on !== undefined ? { on: p.on } : {}),
-      ...(p.targetTempC !== undefined ? { targetTempC: p.targetTempC } : {}),
-    };
-  }
-  if (device.type === 'blind') {
-    const p = patch as BlindPatch;
-    return {
-      ...device,
-      ...(p.state !== undefined ? { state: p.state } : {}),
-    };
-  }
-  const p = patch as DoorSensorPatch;
-  return {
-    ...device,
-    ...(p.state !== undefined ? { state: p.state } : {}),
-  };
-}
-
 export function projectHomeState(store: OptimisticHomeState): HomeState | null {
   if (!store.confirmed) {
     return null;
@@ -91,7 +56,7 @@ export function projectHomeState(store: OptimisticHomeState): HomeState | null {
     const idx = devices.findIndex((d) => d.id === mutation.deviceId);
     if (idx === -1) continue;
     devices = devices.map((device, i) =>
-      i === idx ? applyOptimisticPatch(device, mutation.patch) : device,
+      i === idx ? applyDevicePatch(device, mutation.patch) : device,
     );
   }
   const { totalWatts, roomWatts } = computePowerSnapshot(
@@ -179,28 +144,18 @@ function timeoutSignal(): AbortSignal | undefined {
     : undefined;
 }
 
-export async function fetchHomeState(): Promise<HomeState> {
+async function requestJson<T>(
+  url: string,
+  init: RequestInit | undefined,
+  fallbackErrorPrefix: string,
+): Promise<T> {
   const signal = timeoutSignal();
-  const res = await fetch('/api/home', signal ? { signal } : undefined);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch home state (${res.status})`);
-  }
-  return (await res.json()) as HomeState;
-}
-
-export async function patchDeviceState(
-  deviceId: string,
-  patch: DevicePatch,
-): Promise<HomeState> {
-  const signal = timeoutSignal();
-  const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
+  const res = await fetch(url, {
+    ...init,
     ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
-    let message = `Update failed (${res.status})`;
+    let message = `${fallbackErrorPrefix} (${res.status})`;
     try {
       const body = (await res.json()) as { error?: string };
       if (body.error) {
@@ -211,7 +166,26 @@ export async function patchDeviceState(
     }
     throw new Error(message);
   }
-  return (await res.json()) as HomeState;
+  return (await res.json()) as T;
+}
+
+export async function fetchHomeState(): Promise<HomeState> {
+  return requestJson<HomeState>('/api/home', undefined, 'Failed to fetch home state');
+}
+
+export async function patchDeviceState(
+  deviceId: string,
+  patch: DevicePatch,
+): Promise<HomeState> {
+  return requestJson<HomeState>(
+    `/api/devices/${encodeURIComponent(deviceId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Update failed',
+  );
 }
 
 export function appendTelemetrySample(
@@ -242,85 +216,46 @@ export function appendTelemetrySample(
 }
 
 export async function fetchHistory(roomId: string): Promise<HistoryResponse> {
-  const signal = timeoutSignal();
-  const res = await fetch(
+  return requestJson<HistoryResponse>(
     `/api/history?roomId=${encodeURIComponent(roomId)}`,
-    signal ? { signal } : undefined,
+    undefined,
+    'Failed to fetch history',
   );
-  if (!res.ok) {
-    throw new Error(`Failed to fetch history (${res.status})`);
-  }
-  return (await res.json()) as HistoryResponse;
 }
 
 export async function patchSimState(patch: SimPatch): Promise<HomeState> {
-  const signal = timeoutSignal();
-  const res = await fetch('/api/sim', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-    ...(signal ? { signal } : {}),
-  });
-  if (!res.ok) {
-    let message = `Simulation update failed (${res.status})`;
-    try {
-      const body = (await res.json()) as { error?: string };
-      if (body.error) {
-        message = body.error;
-      }
-    } catch {
-      // ignore non-JSON error bodies
-    }
-    throw new Error(message);
-  }
-  return (await res.json()) as HomeState;
+  return requestJson<HomeState>(
+    '/api/sim',
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Simulation update failed',
+  );
 }
 
 export async function applyScene(sceneId: SceneId): Promise<HomeState> {
-  const signal = timeoutSignal();
-  const res = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/apply`, {
-    method: 'POST',
-    ...(signal ? { signal } : {}),
-  });
-  if (!res.ok) {
-    let message = `Scene apply failed (${res.status})`;
-    try {
-      const body = (await res.json()) as { error?: string };
-      if (body.error) {
-        message = body.error;
-      }
-    } catch {
-      // ignore non-JSON error bodies
-    }
-    throw new Error(message);
-  }
-  return (await res.json()) as HomeState;
+  return requestJson<HomeState>(
+    `/api/scenes/${encodeURIComponent(sceneId)}/apply`,
+    { method: 'POST' },
+    'Scene apply failed',
+  );
 }
 
 export async function patchRuleState(
   ruleId: RuleId,
   patch: RulePatch,
 ): Promise<HomeState> {
-  const signal = timeoutSignal();
-  const res = await fetch(`/api/rules/${encodeURIComponent(ruleId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-    ...(signal ? { signal } : {}),
-  });
-  if (!res.ok) {
-    let message = `Rule update failed (${res.status})`;
-    try {
-      const body = (await res.json()) as { error?: string };
-      if (body.error) {
-        message = body.error;
-      }
-    } catch {
-      // ignore non-JSON error bodies
-    }
-    throw new Error(message);
-  }
-  return (await res.json()) as HomeState;
+  return requestJson<HomeState>(
+    `/api/rules/${encodeURIComponent(ruleId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Rule update failed',
+  );
 }
 
 export interface HomeStateStreamHandlers {

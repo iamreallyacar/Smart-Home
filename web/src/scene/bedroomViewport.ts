@@ -109,9 +109,15 @@ export function mountBedroomViewport(
   canvas.addEventListener('pointerleave', handlePointerLeave);
   canvas.addEventListener('click', handleClick);
 
+  let lastWidth = 0;
+  let lastHeight = 0;
+
   const resize = () => {
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
+    if (width === lastWidth && height === lastHeight) return;
+    lastWidth = width;
+    lastHeight = height;
     renderer.setSize(width, height, false);
     diorama.setViewportSize(width, height);
     renderFrame();
@@ -119,7 +125,6 @@ export function mountBedroomViewport(
 
   const resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(container);
-  window.addEventListener('resize', resize);
   resize();
 
   return {
@@ -147,7 +152,6 @@ export function mountBedroomViewport(
       canvas.removeEventListener('pointerleave', handlePointerLeave);
       canvas.removeEventListener('click', handleClick);
       resizeObserver.disconnect();
-      window.removeEventListener('resize', resize);
       diorama.dispose();
       renderer.forceContextLoss();
       renderer.dispose();

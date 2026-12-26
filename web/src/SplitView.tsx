@@ -23,7 +23,7 @@ export function SplitView() {
         <section className="split-pane split-pane--panel" aria-label="Control panel">
           <PanelApp embedded />
         </section>
-        <section className="split-pane split-pane--scene" aria-label="3D bedroom diorama">
+        <section className="split-pane split-pane--scene" aria-label="3D smart home diorama">
           <SceneApp embedded />
         </section>
       </div>

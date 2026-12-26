@@ -347,3 +347,56 @@ export type DevicePatch =
   | AcPatch
   | BlindPatch
   | DoorSensorPatch;
+
+export function applyDevicePatch(device: Device, patch: DevicePatch): Device {
+  if (device.type === 'light_dimmable') {
+    const p = patch as DimmableLightPatch;
+    return {
+      ...device,
+      ...(p.on !== undefined ? { on: p.on } : {}),
+      ...(p.brightness !== undefined ? { brightness: p.brightness } : {}),
+    };
+  }
+  if (device.type === 'ac') {
+    const p = patch as AcPatch;
+    return {
+      ...device,
+      ...(p.on !== undefined ? { on: p.on } : {}),
+      ...(p.targetTempC !== undefined ? { targetTempC: p.targetTempC } : {}),
+    };
+  }
+  if (device.type === 'blind') {
+    const p = patch as BlindPatch;
+    return {
+      ...device,
+      ...(p.state !== undefined ? { state: p.state } : {}),
+    };
+  }
+  const p = patch as DoorSensorPatch;
+  return {
+    ...device,
+    connectsRoomIds: [device.connectsRoomIds[0], device.connectsRoomIds[1]],
+    ...(p.state !== undefined ? { state: p.state } : {}),
+  };
+}
+
+export function findDeviceById<T extends Device['type']>(
+  devices: readonly Device[],
+  id: string,
+  type: T,
+): Extract<Device, { type: T }> | undefined {
+  return devices.find(
+    (d): d is Extract<Device, { type: T }> => d.id === id && d.type === type,
+  );
+}
+
+export function findRoomDevice<T extends Device['type']>(
+  devices: readonly Device[],
+  roomId: string,
+  type: T,
+): Extract<Device, { type: T }> | undefined {
+  return devices.find(
+    (d): d is Extract<Device, { type: T }> =>
+      d.roomId === roomId && d.type === type,
+  );
+}

@@ -41,7 +41,6 @@ export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
 export interface HomeStateContextValue {
   state: HomeState | null;
-  history: TelemetrySample[];
   connection: ConnectionStatus;
   error: string | null;
   activeRoomId: string;
@@ -54,6 +53,7 @@ export interface HomeStateContextValue {
 }
 
 const HomeStateContext = createContext<HomeStateContextValue | null>(null);
+const HomeHistoryContext = createContext<TelemetrySample[] | null>(null);
 
 function readInitialRoomId(): string {
   if (typeof window === 'undefined') {
@@ -211,6 +211,32 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
       });
   }, [activeRoomId, connection]);
 
+  const enqueueServerMutation = useCallback(
+    (request: () => Promise<HomeState>, fallbackError: string) => {
+      setError(null);
+      const run = patchQueueRef.current.then(async () => {
+        try {
+          const updated = await request();
+          if (!activeRef.current) return;
+          const shouldReconcile = needsResyncRef.current;
+          needsResyncRef.current = false;
+          setStore((prev) =>
+            shouldReconcile
+              ? reconcileServerSnapshot(prev, updated)
+              : receiveServerState(prev, updated),
+          );
+        } catch (err: unknown) {
+          if (!activeRef.current) return;
+          setError(err instanceof Error ? err.message : fallbackError);
+        }
+      });
+
+      patchQueueRef.current = run;
+      return run;
+    },
+    [],
+  );
+
   const updateDevice = useCallback((deviceId: string, patch: DevicePatch) => {
     const mutationId = nextMutationIdRef.current++;
     setError(null);
@@ -244,86 +270,32 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
     return run;
   }, []);
 
-  const updateSim = useCallback((patch: SimPatch) => {
-    setError(null);
-    const run = patchQueueRef.current.then(async () => {
-      try {
-        const updated = await patchSimState(patch);
-        if (!activeRef.current) return;
-        const shouldReconcile = needsResyncRef.current;
-        needsResyncRef.current = false;
-        setStore((prev) =>
-          shouldReconcile
-            ? reconcileServerSnapshot(prev, updated)
-            : receiveServerState(prev, updated),
-        );
-      } catch (err: unknown) {
-        if (!activeRef.current) return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to update simulation settings.',
-        );
-      }
-    });
+  const updateSim = useCallback(
+    (patch: SimPatch) =>
+      enqueueServerMutation(
+        () => patchSimState(patch),
+        'Failed to update simulation settings.',
+      ),
+    [enqueueServerMutation],
+  );
 
-    patchQueueRef.current = run;
-    return run;
-  }, []);
+  const applyScene = useCallback(
+    (sceneId: SceneId) =>
+      enqueueServerMutation(
+        () => postApplyScene(sceneId),
+        'Failed to apply scene.',
+      ),
+    [enqueueServerMutation],
+  );
 
-  const applyScene = useCallback((sceneId: SceneId) => {
-    setError(null);
-    const run = patchQueueRef.current.then(async () => {
-      try {
-        const updated = await postApplyScene(sceneId);
-        if (!activeRef.current) return;
-        const shouldReconcile = needsResyncRef.current;
-        needsResyncRef.current = false;
-        setStore((prev) =>
-          shouldReconcile
-            ? reconcileServerSnapshot(prev, updated)
-            : receiveServerState(prev, updated),
-        );
-      } catch (err: unknown) {
-        if (!activeRef.current) return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to apply scene.',
-        );
-      }
-    });
-
-    patchQueueRef.current = run;
-    return run;
-  }, []);
-
-  const updateRule = useCallback((ruleId: RuleId, patch: RulePatch) => {
-    setError(null);
-    const run = patchQueueRef.current.then(async () => {
-      try {
-        const updated = await patchRuleState(ruleId, patch);
-        if (!activeRef.current) return;
-        const shouldReconcile = needsResyncRef.current;
-        needsResyncRef.current = false;
-        setStore((prev) =>
-          shouldReconcile
-            ? reconcileServerSnapshot(prev, updated)
-            : receiveServerState(prev, updated),
-        );
-      } catch (err: unknown) {
-        if (!activeRef.current) return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to update automation rule.',
-        );
-      }
-    });
-
-    patchQueueRef.current = run;
-    return run;
-  }, []);
+  const updateRule = useCallback(
+    (ruleId: RuleId, patch: RulePatch) =>
+      enqueueServerMutation(
+        () => patchRuleState(ruleId, patch),
+        'Failed to update automation rule.',
+      ),
+    [enqueueServerMutation],
+  );
 
   const dismissError = useCallback(() => {
     setError(null);
@@ -347,7 +319,6 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
   const value = useMemo<HomeStateContextValue>(
     () => ({
       state: projectedState,
-      history,
       connection,
       error,
       activeRoomId,
@@ -360,7 +331,6 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
     }),
     [
       projectedState,
-      history,
       connection,
       error,
       activeRoomId,
@@ -375,7 +345,9 @@ export function HomeStateProvider({ children }: HomeStateProviderProps) {
 
   return (
     <HomeStateContext.Provider value={value}>
-      {children}
+      <HomeHistoryContext.Provider value={history}>
+        {children}
+      </HomeHistoryContext.Provider>
     </HomeStateContext.Provider>
   );
 }
@@ -386,4 +358,12 @@ export function useHomeState(): HomeStateContextValue {
     throw new Error('useHomeState must be used within a HomeStateProvider.');
   }
   return ctx;
+}
+
+export function useRoomHistory(): TelemetrySample[] {
+  const history = useContext(HomeHistoryContext);
+  if (!history) {
+    throw new Error('useRoomHistory must be used within a HomeStateProvider.');
+  }
+  return history;
 }
